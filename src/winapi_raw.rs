@@ -437,3 +437,54 @@ extern "system" {
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn IsProcessInJob(ProcessHandle: HANDLE, JobHandle: HANDLE, Result: *mut BOOL) -> BOOL;
 }
+
+// ---- 真实路径解析（短名 / junction / 符号链接 / 尾点空格）----
+// `GetFinalPathNameByHandleW` 是唯一能把「词法上不同的同一个位置」统一起来的
+// 手段：`PROGRA~3`（8.3 短名）、junction、符号链接、尾随点/空格，全都会被解析
+// 成同一个最终路径。纯字符串比较对它们完全无能为力。
+pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+pub const FILE_NAME_NORMALIZED: u32 = 0x0;
+pub const VOLUME_NAME_DOS: u32 = 0x0;
+
+#[link(name = "kernel32")]
+extern "system" {
+    /// 取句柄对应的最终路径。返回写入的 UTF-16 单元数（不含结尾 NUL）；
+    /// 缓冲不足时返回所需长度（含 NUL）。
+    pub fn GetFinalPathNameByHandleW(
+        hFile: HANDLE,
+        lpszFilePath: *mut u16,
+        cchFilePath: u32,
+        dwFlags: u32,
+    ) -> u32;
+}
+
+// ---- 一次性文件的独占抢占 ----
+//
+// 用途：consent 的「一份批准只能被消费一次」（AR-U5）。
+//
+// 为什么不能靠 `DeleteFile` / `MoveFile` 判成败：Windows 上多个线程可以各自
+// 打开同一文件的句柄（默认共享删除），对**同一个 file object** 做删除或改名，
+// 每个调用都会返回成功 —— 实测 8 线程并发出现过 4 个「成功」。
+// 串行时第二次必然失败，所以这不是逻辑错，而是并发语义如此。
+//
+// 可靠做法是**独占打开**（`dwShareMode = 0`）：只有一个调用能拿到句柄，
+// 其余得到共享冲突。拿到之后在句柄上标记删除，关闭句柄时文件才真正消失。
+pub const DELETE: u32 = 0x0001_0000;
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+pub const FileDispositionInfo: i32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FILE_DISPOSITION_INFO {
+    pub DeleteFile: u8,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn SetFileInformationByHandle(
+        hFile: HANDLE,
+        FileInformationClass: i32,
+        lpFileInformation: *mut c_void,
+        dwBufferSize: u32,
+    ) -> BOOL;
+}

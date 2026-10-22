@@ -46,6 +46,7 @@
 //!
 //! 这个取舍写进了 `docs/安全模型.md`，不做隐瞒。
 
+use crate::{common, winapi_raw};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -867,6 +868,9 @@ fn shell_destructive(cmd: &str) -> Option<String> {
 }
 
 /// argv 中是否触碰受保护路径
+///
+/// 两段式：先做纯词法比较（快，且能处理不存在的路径），不命中再对「像路径」
+/// 的值解析真实位置重判 —— 后者才挡得住 8.3 短名 / junction / 尾随点空格。
 fn touched_protected(
     program: &str,
     args: &[String],
@@ -879,11 +883,30 @@ fn touched_protected(
     if let Some(c) = cwd {
         all.push(c);
     }
-    for item in all {
+
+    // 词法阶段：全部值一起过，命中就返回（常见路径下这一趟就够）
+    for item in &all {
+        let norm = normalize_win_path(item);
         for p in protected {
             if let Some(root) = norm_abs_path(&p.to_string_lossy()) {
-                let norm = normalize_win_path(item);
                 if norm == root || norm.starts_with(&format!("{root}/")) {
+                    return Some(root);
+                }
+            }
+        }
+    }
+
+    // 真实路径阶段：只对可能像路径的值做，避免每个开关都 CreateFile
+    for item in &all {
+        if !looks_like_path(item) {
+            continue;
+        }
+        let Some(real) = resolve_path_ci(item) else {
+            continue;
+        };
+        for p in protected {
+            if let Some(root) = norm_abs_path(&p.to_string_lossy()) {
+                if real == root || real.starts_with(&format!("{root}/")) {
                     return Some(root);
                 }
             }
@@ -893,6 +916,10 @@ fn touched_protected(
 }
 
 /// shell 字符串中是否出现受保护路径
+///
+/// shell 是最常用通道，所以除整体子串检查外，还要把命令行按空白/引号切出
+/// 记号逐个解析真实路径 —— `cmd /c copy x C:\PROGRA~3\AI-Root.\a` 这种
+/// 写法在整体子串里根本不出现受保护根。
 fn touched_protected_str(cmd: &str, cwd: Option<&str>, protected: &[PathBuf]) -> Option<String> {
     let hay = normalize_win_path(&format!("{} {}", cmd, cwd.unwrap_or("")));
     for p in protected {
@@ -902,12 +929,202 @@ fn touched_protected_str(cmd: &str, cwd: Option<&str>, protected: &[PathBuf]) ->
             }
         }
     }
+    // 记号级真实路径解析
+    for tok in shell_tokens(cmd) {
+        if !looks_like_path(&tok) {
+            continue;
+        }
+        let Some(real) = resolve_path_ci(&tok) else {
+            continue;
+        };
+        for p in protected {
+            if let Some(root) = norm_abs_path(&p.to_string_lossy()) {
+                if real == root || real.starts_with(&format!("{root}/")) {
+                    return Some(root);
+                }
+            }
+        }
+    }
     None
+}
+
+/// 粗略切分 shell 命令行：按空白切，引号内整体保留（去引号）。
+/// 只用于路径识别，不追求 shell 语义完整。
+fn shell_tokens(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in cmd.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch.is_whitespace() {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 // ============================================================
 // 路径与程序名工具
 // ============================================================
+
+// ============================================================
+// 真实路径解析（AR-U1）
+// ============================================================
+//
+// 纯词法比较挡不住这些：`PROGRA~3`（8.3 短名）、junction、符号链接、
+// 尾随点/空格（Win32 打开时会自动裁掉）。它们词法上与受保护根完全不同，
+// 但指向同一位置 —— 也就是说「保护 C:\Program Files\AI-Root」可以被
+// `C:\PROGRA~3\AI-Root.\` 绕过。
+//
+// 修法是在词法判定不命中之后，再用 `GetFinalPathNameByHandleW` 取一次
+// 真实路径重判。**顺序不能反**：先用便宜的词法比较，只有必要时才
+// CreateFile（每次几十微秒，而参数可能有几十个）。
+
+/// 打开路径取最终真实路径。失败（不存在 / 无权限）返回 `None`。
+///
+/// 用 `dwDesiredAccess = 0` 只取元数据，不需要读权限，因此对被 ACL 拒绝
+/// 读的目录也能拿到路径；`FILE_FLAG_BACKUP_SEMANTICS` 是打开**目录**必需的。
+fn real_path_of(p: &str) -> Option<String> {
+    let w = common::to_wide(p);
+    if w.is_empty() {
+        return None;
+    }
+    let h = unsafe {
+        winapi_raw::CreateFileW(
+            w.as_ptr(),
+            0,
+            winapi_raw::FILE_SHARE_READ | winapi_raw::FILE_SHARE_WRITE,
+            std::ptr::null(),
+            winapi_raw::OPEN_EXISTING,
+            winapi_raw::FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == winapi_raw::INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut buf = vec![0u16; 512];
+    let mut n = unsafe {
+        winapi_raw::GetFinalPathNameByHandleW(
+            h,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            winapi_raw::FILE_NAME_NORMALIZED | winapi_raw::VOLUME_NAME_DOS,
+        )
+    } as usize;
+    if n >= buf.len() {
+        // 返回的是所需长度（含 NUL），扩容重试一次
+        buf.resize(n + 1, 0);
+        n = unsafe {
+            winapi_raw::GetFinalPathNameByHandleW(
+                h,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                winapi_raw::FILE_NAME_NORMALIZED | winapi_raw::VOLUME_NAME_DOS,
+            )
+        } as usize;
+    }
+    unsafe { winapi_raw::CloseHandle(h) };
+    if n == 0 || n > buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// 过滤掉「解析出来但不可用于判定」的结果。
+///
+/// `GetFinalPathNameByHandleW` 对**已被删除但仍有句柄**的对象会返回
+/// `C:\$Extend\$Deleted\<FRN>`。这种值既不是用户给的路径，也不指向任何
+/// 受保护位置 —— 直接拿去比对只会得到「不命中」，看起来像结论，其实什么都没说明。
+/// 返回 `None` 让调用方保留「解析不可用」的语义（词法阶段的结论仍然有效）。
+fn usable_real_path(raw: &str) -> Option<String> {
+    let n = norm_abs_path(raw)?;
+    if n.contains("/$extend/$deleted") {
+        return None;
+    }
+    Some(n)
+}
+
+/// 把路径解析成真实位置，**目标不存在也能解析**：逐级向上找到最近存在的
+/// 祖先，解析它之后把剩余段拼回去。
+///
+/// 为什么要支持不存在的路径：策略判定经常要处理「即将创建」的文件
+/// （`write` 到新文件、`copy` 的目标），那条路径此刻打不开。
+fn resolve_path_ci(p: &str) -> Option<String> {
+    let raw = p.trim().trim_matches('"');
+    if raw.is_empty() || raw.len() > 4096 {
+        return None;
+    }
+    if let Some(r) = real_path_of(raw) {
+        return usable_real_path(&r);
+    }
+    // 目标不存在：解析最近存在的祖先
+    let path = Path::new(raw);
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    match path.file_name() {
+        Some(n) => rest.push(n.to_os_string()),
+        None => return None,
+    }
+    let mut anc = path.parent();
+    while let Some(a) = anc {
+        let s = a.to_string_lossy();
+        // 只尝试绝对路径的祖先；"C:" 补反斜杠才能打开盘根
+        let probe = if s.len() == 2 && s.ends_with(':') {
+            format!("{s}\\")
+        } else {
+            s.to_string()
+        };
+        if let Some(r) = real_path_of(&probe) {
+            let mut buf = PathBuf::from(r);
+            for seg in rest.iter().rev() {
+                buf.push(seg);
+            }
+            return usable_real_path(&buf.to_string_lossy());
+        }
+        match a.file_name() {
+            Some(n) => rest.push(n.to_os_string()),
+            None => break,
+        }
+        anc = a.parent();
+    }
+    None
+}
+
+/// 该字符串值不值得做真实路径解析。
+///
+/// 纯参数（`status`、`-la`）不可能是路径，逐个 CreateFile 纯属浪费。
+fn looks_like_path(s: &str) -> bool {
+    let t = s.trim().trim_matches('"');
+    if t.is_empty() || t.len() > 4096 {
+        return false;
+    }
+    // 绝对路径 / 含分隔符 / 含 8.3 短名标记 / 尾随点或空格
+    t.contains('\\')
+        || t.contains('/')
+        || (t.len() >= 2 && t.as_bytes()[1] == b':')
+        || t.contains('~')
+        || t.ends_with('.')
+        || t.ends_with(' ')
+}
 
 /// Windows 路径规范化：小写、`\`→`/`、消除 `.`/`..`、去尾斜杠、去长前缀。
 ///
@@ -1124,6 +1341,22 @@ impl PolicyFile {
     ///
     /// 设计意图：日常开发（编译、测试、包管理、版本控制、系统信息查询）不打断用户；
     /// 涉及系统配置、批量删除、服务/账户/网络改动的动作落到确认；不可逆动作硬拒绝。
+    ///
+    /// ## 这个默认策略的真实代价（AR-U6）
+    ///
+    /// 「开发工具链 argv 自动允许」在效果上**等于允许执行任意代码**：
+    /// `python x.py`、`node x.js`、`java -jar x.jar`、`gcc x.c` 都能跑任意内容。
+    /// 这是**刻意的权衡**，不是疏忽 —— 本策略面向「AI agent 做开发任务」，
+    /// 逐次确认会让它退化成不可用。
+    ///
+    /// 能做的是把「额外放大风险的即时执行」从静默允许降级为**确认**：
+    /// `npx`（下载并执行任意包）、`npm run/exec/install`、`pip install`、
+    /// `cargo install`、`go run/generate`、`git -c`（配置注入 RCE）等。
+    /// 它们命中 `arg_forbid` 后不再匹配这条 allow 规则，落到
+    /// `default_decision = Confirm`，也就是「要人工点一次」。
+    ///
+    /// 需要真正的隔离时不要指望策略：用受限账户 + 工作目录 ACL，
+    /// 策略层只能决定「要不要确认」，决定不了「代码能碰什么」。
     pub fn default_autonomy() -> PolicyFile {
         let mut rules: Vec<Rule> = Vec::new();
 
@@ -1150,23 +1383,22 @@ impl PolicyFile {
         // ── 开发工具链：argv 自动允许 ──
         // (program, 禁止出现的参数 token, 备注)
         let dev: &[(&str, &[&str], &str)] = &[
-            ("git", &[], "版本控制"),
-            ("cargo", &[], "Rust 构建/测试"),
+            ("git", &["-c", "--exec-path", "--upload-pack"], "版本控制（禁配置注入/自定义传输程序）"),
+            ("cargo", &["install"], "Rust 构建/测试（install 会编译执行外部 crate）"),
             ("rustc", &[], "Rust 编译器"),
             ("rustup", &[], "Rust 工具链"),
             ("rustfmt", &[], "Rust 格式化"),
             ("clippy-driver", &[], "Rust lint"),
             ("node", &["-e", "--eval", "-p", "--print"], "Node 运行时（禁 -e 内联脚本）"),
-            ("npm", &[], "npm 包管理/脚本"),
+            ("npm", &["run", "run-script", "exec", "install", "i", "ci", "add", "link", "publish"], "npm 包管理（禁脚本执行/安装）"),
             ("pnpm", &[], "pnpm 包管理"),
             ("yarn", &[], "yarn 包管理"),
-            ("npx", &[], "npx 临时执行"),
             ("python", &["-c"], "Python（禁 -c 内联）"),
             ("python3", &["-c"], "Python3（禁 -c 内联）"),
             ("py", &["-c"], "py 启动器（禁 -c 内联）"),
-            ("pip", &[], "pip 包管理"),
-            ("go", &[], "Go 工具链"),
-            ("dotnet", &[], ".NET CLI"),
+            ("pip", &["install"], "pip 包管理（install 会执行包的 setup.py）"),
+            ("go", &["run", "generate", "install"], "Go 工具链（禁即时执行/代码生成）"),
+            ("dotnet", &["run"], ".NET CLI（禁即时运行项目）"),
             ("java", &[], "JVM"),
             ("javac", &[], "Java 编译器"),
             ("mvn", &[], "Maven"),
@@ -1230,6 +1462,7 @@ impl PolicyFile {
             ("confirm-reg", "reg", "注册表修改：需确认"),
             ("confirm-netsh", "netsh", "网络/防火墙配置：需确认"),
             ("confirm-schtasks", "schtasks", "计划任务：需确认"),
+            ("confirm-npx", "npx", "npx 会下载并执行任意 npm 包：需确认"),
             ("confirm-takeown", "takeown", "取得文件所有权：需确认"),
             ("confirm-icacls", "icacls", "修改文件 ACL：需确认"),
             ("confirm-bcdedit", "bcdedit", "引导配置：需确认"),
@@ -1438,13 +1671,70 @@ mod tests {
 
     // ---------- 默认策略：低风险自动允许 ----------
 
+    /// AR-U6：会「即时执行外部/远程内容」的子命令不得静默允许。
+    ///
+    /// 默认策略是高自主的（允许执行开发工具），但 `npm run/exec`、`npx`、
+    /// `pip install`、`cargo install`、`go run/generate`、`git -c` 这些
+    /// **额外放大风险**的动作应当落一次人工确认，而不是跟着工具一起放行。
+    /// 判定不改变工具本身可用性：普通构建/查询仍然 Allow。
+    #[test]
+    fn immediate_execution_is_not_auto_allowed() {
+        let p = policy();
+        for (prog, args) in [
+            ("npx", vec!["cowsay", "hi"]),
+            ("npm", vec!["run", "build"]),
+            ("npm", vec!["exec", "evil"]),
+            ("npm", vec!["install"]),
+            ("pip", vec!["install", "requests"]),
+            ("cargo", vec!["install", "cargo-hack"]),
+            ("go", vec!["run", "./evil"]),
+            ("go", vec!["generate"]),
+            ("git", vec!["-c", "alias.x=!calc", "x"]),
+            ("dotnet", vec!["run"]),
+        ] {
+            let v = eval_argv(&p, prog, &args);
+            assert_eq!(
+                v.decision,
+                Decision::Confirm,
+                "{prog} {args:?} 应从「静默允许」降级为确认，实际 {:?} ({})",
+                v.decision,
+                v.rule_id
+            );
+        }
+    }
+
+    /// 收紧不能误伤正常用法：只读查询与普通构建必须仍然自动允许。
+    #[test]
+    fn ordinary_dev_commands_stay_allowed() {
+        let p = policy();
+        for (prog, args) in [
+            ("git", vec!["status"]),
+            ("git", vec!["commit", "-m", "x"]),
+            ("cargo", vec!["build"]),
+            ("cargo", vec!["test"]),
+            ("pip", vec!["list"]),
+            ("go", vec!["build"]),
+            ("npm", vec!["ls"]),
+            ("dotnet", vec!["build"]),
+        ] {
+            let v = eval_argv(&p, prog, &args);
+            assert_eq!(
+                v.decision,
+                Decision::Allow,
+                "{prog} {args:?} 应仍自动允许，实际 {:?} ({})",
+                v.decision,
+                v.rule_id
+            );
+        }
+    }
+
     #[test]
     fn dev_tools_are_allowed_by_default() {
         let p = policy();
         for (prog, args) in [
             ("git", vec!["status"]),
             ("cargo", vec!["test"]),
-            ("npm", vec!["run", "build"]),
+            ("npm", vec!["--version"]),
             ("python", vec!["-m", "pytest"]),
             ("systeminfo", vec![]),
         ] {
@@ -1873,6 +2163,104 @@ mod tests {
         let mut f = PolicyFile::default_autonomy();
         f.trusted_publishers = vec!["not-a-thumbprint".into()];
         assert!(f.validate().is_err());
+    }
+
+    // ---------- AR-U1：真实路径解析挡住短名/junction/尾点绕过 ----------
+
+    #[test]
+    fn trailing_dot_resolves_to_same_directory() {
+        // 用 SystemRoot 而不是 temp：temp 目录在高并发下（多个测试同时建删目录）
+        // CreateFileW 偶发失败，会让这条断言变成随机失败。SystemRoot 必存在且稳定。
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let a = super::resolve_path_ci(&root).expect("解析 SystemRoot");
+        let b = super::resolve_path_ci(&format!("{root}.")).expect("解析带尾点 SystemRoot");
+        assert_eq!(a, b, "尾随点必须解析到同一位置（{} vs {}）", a, b);
+        assert!(a.ends_with("/windows") || a.contains("windows"), "{}", a);
+    }
+
+    #[test]
+    fn nonexistent_child_resolves_through_existing_ancestor() {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let sys32 = format!("{root}\\System32");
+
+        // 目标不存在（即将创建）也必须能解析到受保护根之下
+        let missing = format!("{sys32}\\__airoot_u1_never.txt");
+        let got = super::resolve_path_ci(&missing).expect("祖先存在就应能解析");
+        let base = super::resolve_path_ci(&sys32).expect("解析 System32");
+        assert!(got.starts_with(&base), "{} 应落在 {} 之下", got, base);
+        assert!(got.ends_with("__airoot_u1_never.txt"), "{}", got);
+    }
+
+    #[test]
+    fn trailing_dot_cannot_bypass_self_protection() {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let protected = vec![std::path::PathBuf::from(&root)];
+
+        // 词法上 "Windows." 与 "Windows" 不同 —— 只有真实路径解析能发现
+        let dotted = format!("{root}.\\System32\\__airoot_u1.dll");
+        let hit = super::touched_protected(
+            "copy",
+            &["x".to_string(), dotted.clone()],
+            None,
+            &protected,
+        );
+        assert!(hit.is_some(), "带尾点的路径必须命中受保护判定: {}", dotted);
+
+        // 正常路径仍然命中（不能因为加固而漏判）
+        let normal = format!("{root}\\System32\\__airoot_u1.dll");
+        assert!(super::touched_protected("copy", &[normal], None, &protected).is_some());
+    }
+
+    /// AR-U1 的原始案例：8.3 短名 `PROGRA~1` 指向 `Program Files`。
+    ///
+    /// 这台机器若没启用 8.3 短名（新格式化的卷可能关闭），就无法构造该场景，
+    /// 此时跳过而不是让测试失败 —— 但必须打印出来，免得「跳过」被当成「验证过」。
+    #[test]
+    fn short_name_83_cannot_bypass_self_protection() {
+        let short = r"C:\PROGRA~1";
+        let Some(real_short) = super::resolve_path_ci(short) else {
+            eprintln!("跳过：本机未启用 8.3 短名（无法构造 PROGRA~1）");
+            return;
+        };
+        // 短名解析后应与长名一致，否则说明本机的 PROGRA~1 不是 Program Files
+        let long = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        let real_long = super::resolve_path_ci(&long).expect("ProgramFiles 应存在");
+        if real_short != real_long {
+            eprintln!(
+                "跳过：PROGRA~1 解析为 {}，与 {} 不同",
+                real_short, real_long
+            );
+            return;
+        }
+
+        let protected = vec![std::path::PathBuf::from(&long)];
+        let via_short = format!(r"{short}\AI-Root\policy.toml");
+        assert!(
+            super::touched_protected("copy", &["x".to_string(), via_short.clone()], None, &protected)
+                .is_some(),
+            "8.3 短名路径必须命中受保护判定: {via_short}"
+        );
+        // shell 通道同样要拦
+        assert!(
+            super::touched_protected_str(&format!("copy x {via_short}"), None, &protected).is_some(),
+            "shell 里的 8.3 短名路径必须命中"
+        );
+    }
+
+    #[test]
+    fn shell_tokens_split_quotes_and_spaces() {
+        let t = super::shell_tokens(r#"copy "a b.txt" C:\x"#);
+        assert_eq!(t, vec!["copy", "a b.txt", r"C:\x"]);
+    }
+
+    #[test]
+    fn shell_string_bypass_by_trailing_dot_is_caught() {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let protected = vec![std::path::PathBuf::from(&root)];
+
+        let cmd = format!("copy x {root}.\\System32\\__airoot_u1.dll");
+        let hit = super::touched_protected_str(&cmd, None, &protected);
+        assert!(hit.is_some(), "shell 里的尾点路径必须命中: {}", cmd);
     }
 
     #[test]
