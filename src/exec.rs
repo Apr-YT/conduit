@@ -17,7 +17,9 @@
 //! 超时控制：`try_wait` 轮询 + `taskkill /T /F` 杀整棵进程树。
 
 use crate::common;
+use crate::winapi_raw;
 use std::io::Read;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -399,6 +401,78 @@ fn cleanup_temp(path: &std::path::Path) {
     }
 }
 
+// ---------------- 子进程生命周期绑定（Job Object）----------------
+//
+// AR-U3 的根因不是"停止时没 join"，而是**应用层根本没有机会收尾**：
+// Stop-Service 最终可能强杀进程，进程一死，它起的子进程（SYSTEM 身份）
+// 就成孤儿，谁都管不到。join/wait 都要求进程还活着才能执行。
+//
+// 正解是内核层的 Job Object：所有子进程挂进同一个 kill-on-close 的 Job，
+// 中继进程无论怎么死，内核都会连带终止全部成员。
+//
+// 两处都要做：
+//   1) 启动时把**本进程**加进 Job —— 之后 fork 出的后代自动成为成员，
+//      不存在"spawn 之后、assign 之前"漏掉孙进程的窗口；
+//   2) spawn 后逐个 assign —— 兜底 1) 失败的情形（例如服务已在 SCM 的
+//      Job 里且不支持嵌套）。
+
+static EXEC_JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+/// 创建（或取回）kill-on-close 的 Job，并尝试把当前进程加进去。
+fn exec_job() -> Option<winapi_raw::HANDLE> {
+    let slot = EXEC_JOB.get_or_init(|| unsafe {
+        let job = winapi_raw::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() {
+            common::log_event(serde_json::json!({
+                "type": "job_create_failed",
+                "os_error": std::io::Error::last_os_error().raw_os_error(),
+                "impact": "子进程不再与中继绑定，停止时可能留下孤儿"
+            }));
+            return None;
+        }
+        let mut info = winapi_raw::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = winapi_raw::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = winapi_raw::SetInformationJobObject(
+            job,
+            winapi_raw::JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<winapi_raw::JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            common::log_event(serde_json::json!({
+                "type": "job_config_failed",
+                "os_error": std::io::Error::last_os_error().raw_os_error()
+            }));
+            winapi_raw::CloseHandle(job);
+            return None;
+        }
+        // 把自己加进去：此后 fork 的后代自动是成员，不会漏掉孙进程
+        if winapi_raw::AssignProcessToJobObject(job, winapi_raw::GetCurrentProcess()) == 0 {
+            common::log_event(serde_json::json!({
+                "type": "job_self_assign_failed",
+                "os_error": std::io::Error::last_os_error().raw_os_error(),
+                "note": "可能已处于不支持嵌套的 Job 中，退化为逐个 assign 子进程"
+            }));
+        }
+        Some(job as usize)
+    });
+    slot.map(|v| v as winapi_raw::HANDLE)
+}
+
+/// 把刚 spawn 的子进程纳入 Job。失败只记事件，不影响命令执行 ——
+/// 失败意味着这条命令的后代仍可能在中继被杀时逃逸。
+fn bind_child_to_job(child: &std::process::Child) {
+    let Some(job) = exec_job() else { return };
+    let ph = child.as_raw_handle() as winapi_raw::HANDLE;
+    if unsafe { winapi_raw::AssignProcessToJobObject(job, ph) } == 0 {
+        common::log_event(serde_json::json!({
+            "type": "job_assign_failed",
+            "pid": child.id(),
+            "os_error": std::io::Error::last_os_error().raw_os_error()
+        }));
+    }
+}
+
 /// spawn 子进程、读取 stdout/stderr、轮询退出状态并在超时时杀进程
 fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
     let start = Instant::now();
@@ -416,6 +490,9 @@ fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
     };
 
     // 取出 stdout/stderr 管道，交给读取线程（各自截断至 OUTPUT_LIMIT）
+    // 尽早绑定 Job：越晚 assign，越可能漏掉它已经 fork 出去的孙进程
+    bind_child_to_job(&child);
+
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     // 读线程边读边写共享缓冲：主线程超时放弃时还能拿到已读到的部分
@@ -536,12 +613,8 @@ fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
 /// 杀掉，使 `dir /s C:\`、`systeminfo`、大日志等输出 >1MB 的命令被「错误超时」。
 /// 现改为超限后**继续排空管道（读到 EOF，丢弃超出的字节）**，让子进程自然跑完退出；
 /// 截断标记仅用于告知客户端输出被裁剪，超时判定完全由子进程真实退出状态决定。
-fn drain_pipe<R: Read>(pipe: Option<R>) -> (Vec<u8>, bool) {
-    drain_pipe_inner(pipe, |_, _| {})
-}
-
-/// 同 [`drain_pipe`]，但每读到一个非空增量就回调一次（供读线程同步到共享缓冲）。
-/// 回调拿到的是**本轮新增**的字节和"是否已发生截断"。
+/// 读完管道并截断到 OUTPUT_LIMIT。每读到一个非空增量就回调一次
+/// （供读线程同步到共享缓冲）。回调拿到的是**本轮新增**的字节和"是否已截断"。
 fn drain_pipe_inner<R: Read, F>(pipe: Option<R>, mut on_chunk: F) -> (Vec<u8>, bool)
 where
     F: FnMut(&[u8], bool),
@@ -742,6 +815,35 @@ fn encode_script(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{escape_cmd_meta, run_argv, run_command, run_script_file_in, truncate_utf8};
+    use std::os::windows::io::AsRawHandle;
+
+    // ---------- 子进程生命周期绑定（AR-U3 回归）----------
+
+    /// 子进程必须真的落在 kill-on-close 的 Job 里。
+    /// 否则中继被强杀时，它起的 SYSTEM 子进程会成孤儿。
+    #[test]
+    fn child_is_bound_to_kill_on_close_job() {
+        let job = super::exec_job().expect("Job 创建失败");
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "ping -n 6 127.0.0.1"]);
+        c.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = c.spawn().expect("起子进程失败");
+        super::bind_child_to_job(&child);
+
+        let mut in_job: i32 = 0;
+        let ok = unsafe {
+            crate::winapi_raw::IsProcessInJob(
+                child.as_raw_handle() as crate::winapi_raw::HANDLE,
+                job,
+                &mut in_job,
+            )
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ok != 0, "IsProcessInJob 调用失败");
+        assert!(in_job != 0, "子进程不在 Job 里 —— 中继被杀时会留下孤儿");
+    }
 
     // ---------- 读线程收尾带宽限（AR-U2 回归）----------
     //

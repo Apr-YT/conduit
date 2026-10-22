@@ -4,7 +4,7 @@
 //! 类型统一用 `*mut c_void`，避免与外部 crate 版本耦合。
 //! 参考：https://learn.microsoft.com/windows/win32/api/ 各 API 文档
 
-#![allow(non_snake_case, non_camel_case_types)]
+#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 // Win32 类型名（BOOL/HANDLE/PCWSTR）保持与官方头文件一致，便于对照文档
 #![allow(clippy::upper_case_acronyms)]
 
@@ -377,4 +377,63 @@ extern "system" {
     pub fn CertFreeCertificateContext(pCertContext: *const c_void) -> BOOL;
 
     pub fn CertCloseStore(hCertStore: HANDLE, dwFlags: u32) -> BOOL;
+}
+
+// ---- Job Object（子进程生命周期绑定）----
+//
+// 用途：把每次 exec 起的子进程放进同一个 kill-on-close 的 Job。中继进程
+// 无论怎么死（Stop-Service、崩溃、SCM 强杀），内核都会顺带终止 Job 里所有
+// 成员 —— 这是「不留下 SYSTEM 权限孤儿进程」的唯一可靠手段，靠应用层
+// join/wait 都做不到（进程被杀时应用层没有执行机会）。
+pub const JobObjectExtendedLimitInformation: i32 = 9;
+pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct IO_COUNTERS {
+    pub ReadOperationCount: u64,
+    pub WriteOperationCount: u64,
+    pub OtherOperationCount: u64,
+    pub ReadTransferCount: u64,
+    pub WriteTransferCount: u64,
+    pub OtherTransferCount: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    pub PerProcessUserTimeLimit: i64,
+    pub PerJobUserTimeLimit: i64,
+    pub LimitFlags: u32,
+    pub MinimumWorkingSetSize: usize,
+    pub MaximumWorkingSetSize: usize,
+    pub ActiveProcessLimit: u32,
+    pub Affinity: usize,
+    pub PriorityClass: u32,
+    pub SchedulingClass: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    pub BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    pub IoInfo: IO_COUNTERS,
+    pub ProcessMemoryLimit: usize,
+    pub JobMemoryLimit: usize,
+    pub PeakProcessMemoryUsed: usize,
+    pub PeakJobMemoryUsed: usize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn CreateJobObjectW(lpJobAttributes: *mut c_void, lpName: PCWSTR) -> HANDLE;
+    pub fn SetInformationJobObject(
+        hJob: HANDLE,
+        JobObjectInformationClass: i32,
+        lpJobObjectInformation: *mut c_void,
+        cbJobObjectInformationLength: u32,
+    ) -> BOOL;
+    pub fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn IsProcessInJob(ProcessHandle: HANDLE, JobHandle: HANDLE, Result: *mut BOOL) -> BOOL;
 }
