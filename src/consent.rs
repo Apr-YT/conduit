@@ -168,8 +168,55 @@ fn risk_note(action: &Action<'_>) -> String {
     }
 }
 
-/// 查找与参数哈希匹配、且仍有效的批准文件。返回对应 rid。
-fn find_approved(dir: &Path, hash: &str) -> Option<String> {
+/// 独占抢占并删除一个 `.approved` 文件。返回 `true` 表示**本次调用**拿到了它。
+///
+/// 实现要点（AR-U5，全部由实测确定）：
+///
+/// - **不能靠 `remove_file` / `rename` 判成败**。Windows 上多个线程可以各自打开
+///   同一文件的句柄（默认允许共享删除），对同一个 file object 做删除或改名时
+///   每个调用都返回成功 —— 8 线程并发实测出现过 4 个「成功」，串行时第二次却
+///   必然失败。也就是说这不是竞态窗口太窄，而是并发语义本身不排他。
+/// - **`dwShareMode = 0` 的独占打开才是排他点**：只有一个调用能拿到句柄，
+///   其余直接得到共享冲突。拿到句柄后在句柄上标记删除，关闭时文件才真正消失，
+///   期间别的线程也打不开它。
+fn claim_and_delete(path: &Path) -> bool {
+    let w = crate::common::to_wide(&path.to_string_lossy());
+    let h = unsafe {
+        crate::winapi_raw::CreateFileW(
+            w.as_ptr(),
+            crate::winapi_raw::GENERIC_READ | crate::winapi_raw::DELETE,
+            0, // 不共享：这就是互斥点
+            std::ptr::null(),
+            crate::winapi_raw::OPEN_EXISTING,
+            crate::winapi_raw::FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == crate::winapi_raw::INVALID_HANDLE_VALUE {
+        return false; // 已被别人抢走 / 已删除
+    }
+    let mut info = crate::winapi_raw::FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        crate::winapi_raw::SetFileInformationByHandle(
+            h,
+            crate::winapi_raw::FileDispositionInfo,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<crate::winapi_raw::FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    unsafe { crate::winapi_raw::CloseHandle(h) }; // 关闭后删除生效
+    ok != 0
+}
+
+/// 服务端消费一次批准：返回 `Some(rid)` 表示「这条参数确实被批准过」。
+///
+/// 消费即删除（一次性），避免同一份批准被重复使用。
+///
+/// **为什么不用「先查找、再删除」**（AR-U5）：那样两个并发请求都能查到同一份
+/// `.approved`，然后各自删一次、各自返回成功 —— 一份批准被消费两次，等于
+/// 一次人工确认放行了两次操作。抢占细节见 [`claim_and_delete`]。
+pub fn take_approval(dir: &Path, action: &Action<'_>) -> Option<String> {
+    let hash = request_hash_for(action);
     let pd = pending_dir(dir);
     let rd = std::fs::read_dir(&pd).ok()?;
     for e in rd.filter_map(|e| e.ok()) {
@@ -177,8 +224,9 @@ fn find_approved(dir: &Path, hash: &str) -> Option<String> {
         let Some(rid) = name.strip_suffix(".approved") else {
             continue;
         };
+        let appr_path = e.path();
         // 批准内容必须与哈希逐字相等
-        let Ok(content) = std::fs::read_to_string(e.path()) else {
+        let Ok(content) = std::fs::read_to_string(&appr_path) else {
             continue;
         };
         if content.trim() != hash {
@@ -189,22 +237,20 @@ fn find_approved(dir: &Path, hash: &str) -> Option<String> {
             continue;
         };
         if req.expires_at_unix < now_unix() {
+            let _ = std::fs::remove_file(&appr_path);
             cleanup(dir, rid);
             continue;
         }
+        // 抢占点：独占打开 + 在句柄上标记删除
+        if !claim_and_delete(&appr_path) {
+            continue;
+        }
+        // 已抢到：把请求与拒绝标记一并清掉（尽力而为）
+        let _ = std::fs::remove_file(pd.join(format!("{rid}.req.json")));
+        let _ = std::fs::remove_file(pd.join(format!("{rid}.denied")));
         return Some(rid.to_string());
     }
     None
-}
-
-/// 服务端消费一次批准：返回 `Some(rid)` 表示「这条参数确实被批准过」。
-///
-/// 消费即删除（一次性），避免同一份批准被重复使用。
-pub fn take_approval(dir: &Path, action: &Action<'_>) -> Option<String> {
-    let hash = request_hash_for(action);
-    let rid = find_approved(dir, &hash)?;
-    cleanup(dir, &rid);
-    Some(rid)
 }
 
 /// 删除一次性文件（req / approved / denied）
@@ -341,6 +387,54 @@ mod tests {
         // 多一个空格也是另一条命令
         assert_eq!(take_approval(&d, &shell("whoami ")), None);
         assert!(take_approval(&d, &shell("whoami")).is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 先确认基础语义：源文件被改名后，第二次 rename 同一源必须失败。
+    #[test]
+    fn rename_same_source_twice_second_fails() {
+        let d = tmp("ren");
+        let a = d.join("a.txt");
+        std::fs::write(&a, "x").unwrap();
+        assert!(std::fs::rename(&a, d.join("b.txt")).is_ok(), "第一次应成功");
+        let second = std::fs::rename(&a, d.join("c.txt"));
+        assert!(second.is_err(), "源已不存在，第二次 rename 必须失败: {second:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// AR-U5：并发消费同一份批准，只能有一个成功。
+    ///
+    /// 「先查找、再删除」的写法下，多个并发请求都能查到同一份 `.approved`，
+    /// 各自删一次、各自返回成功 —— 一次人工确认放行了多次操作。
+    ///
+    /// 跑多轮是必要的：这是竞态，单轮很容易「碰巧通过」。实测用 remove_file
+    /// 当抢占点时，单轮几乎总是 1 个成功，多轮里才会冒出 2 个。
+    #[test]
+    fn concurrent_take_approval_yields_exactly_one() {
+        let d = tmp("race");
+        let a = act("Spooler");
+        for round in 0..20 {
+            let _ = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
+            let req = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
+            approve(&d, &req.id).unwrap();
+
+            let mut hits = 0usize;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        let d = &d;
+                        let a = &a;
+                        s.spawn(move || take_approval(d, a).is_some())
+                    })
+                    .collect();
+                for h in handles {
+                    if h.join().unwrap() {
+                        hits += 1;
+                    }
+                }
+            });
+            assert_eq!(hits, 1, "第 {round} 轮：8 个并发消费只能有 1 个成功（实际 {hits}）");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
