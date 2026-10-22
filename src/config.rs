@@ -131,6 +131,31 @@ pub fn machine_dir() -> PathBuf {
     Path::new(&base).join("AI-Root")
 }
 
+/// 该路径是否落在 SYSTEM 内置账户的 `AppData\Local` 下（AR-U4）。
+///
+/// 服务以 LocalSystem 运行时，`%LOCALAPPDATA%` 解析成
+/// `C:\Windows\system32\config\systemprofile\AppData\Local` —— 与登录用户的
+/// 完全不是同一个位置。不区分的话会出现「`config show` 说用户配置已加载，
+/// 服务实际根本没读到」这种最难排查的状态：两边各自都对。
+pub fn is_system_profile_path(p: &Path) -> bool {
+    let s = p.to_string_lossy().to_lowercase().replace('\\', "/");
+    s.contains("/system32/config/systemprofile/")
+}
+
+/// 用户层归属说明（只在身份与路径不匹配时返回 Some）。
+fn user_layer_note(paths: &Paths) -> Option<String> {
+    let p = paths.user_file();
+    if !is_system_profile_path(&p) {
+        return None;
+    }
+    Some(format!(
+        "当前身份解析到的用户配置目录是 SYSTEM 内置账户的 {}；登录用户 \
+         %LOCALAPPDATA%\\AI-Root\\user.toml 不会对服务生效。若要让偏好真正生效，\
+         请写进管理员策略或规则目录（或用 AIROOT_USER_DIR 显式指定）",
+        p.display()
+    ))
+}
+
 /// 用户级配置目录（`%LOCALAPPDATA%\AI-Root`）
 ///
 /// 为什么用 LOCALAPPDATA 而不是 APPDATA：偏好配置不需要漫游，
@@ -306,6 +331,9 @@ pub fn load(paths: &Paths) -> Effective {
             let before = (file.mode, file.confirm_timeout_secs);
             apply_user(&mut file, &u, &mut notes);
             layers.user = LayerState::Loaded;
+            if let Some(n) = user_layer_note(paths) {
+                notes.push(n);
+            }
             notes.push(format!(
                 "用户配置已应用（mode {}→{}，confirm {}s→{}s）",
                 before.0.as_str(),
@@ -322,6 +350,9 @@ pub fn load(paths: &Paths) -> Effective {
         }
         Ok(None) => {
             layers.user = LayerState::Missing;
+            if let Some(n) = user_layer_note(paths) {
+                notes.push(n);
+            }
             Effective {
                 policy: Policy { file, state },
                 layers,
@@ -382,6 +413,9 @@ pub fn load_readonly(paths: &Paths) -> Effective {
             apply_user(&mut file, &u, &mut notes);
             layers.user = LayerState::Loaded;
             notes.push(fmt_user_applied(&u));
+            if let Some(n) = user_layer_note(paths) {
+                notes.push(n);
+            }
             Effective {
                 policy: Policy { file, state },
                 layers,
@@ -391,6 +425,9 @@ pub fn load_readonly(paths: &Paths) -> Effective {
         }
         Ok(None) => {
             layers.user = LayerState::Missing;
+            if let Some(n) = user_layer_note(paths) {
+                notes.push(n);
+            }
             Effective {
                 policy: Policy { file, state },
                 layers,
@@ -984,6 +1021,45 @@ pub fn invalidate_cache() {
 mod tests {
     use super::*;
     use crate::policy::{Decision, Mode, OpKind};
+
+    // ---------- AR-U4：SYSTEM 身份下的用户配置路径 ----------
+
+    #[test]
+    fn system_profile_path_is_detected() {
+        assert!(
+            is_system_profile_path(Path::new(
+                r"C:\Windows\System32\config\systemprofile\AppData\Local\AI-Root\user.toml"
+            )),
+            "应为 SYSTEM 内置账户目录"
+        );
+        // 大小写与斜杠方向不应影响判断
+        assert!(is_system_profile_path(Path::new(
+            r"c:\windows\system32\config\systemprofile\appdata\local\ai-root\user.toml"
+        )));
+        assert!(!is_system_profile_path(Path::new(
+            r"C:\Users\Admin\AppData\Local\AI-Root\user.toml"
+        )));
+    }
+
+    #[test]
+    fn system_profile_user_layer_produces_note() {
+        let p = Paths {
+            machine: PathBuf::from(r"C:\ProgramData\AI-Root"),
+            user: PathBuf::from(
+                r"C:\Windows\System32\config\systemprofile\AppData\Local\AI-Root",
+            ),
+        };
+        let n = user_layer_note(&p).expect("SYSTEM 内置账户目录必须给出说明");
+        assert!(n.contains("SYSTEM"), "{n}");
+        assert!(n.contains("不会对服务生效"), "{n}");
+
+        // 普通用户目录不应刷噪音
+        let q = Paths {
+            machine: PathBuf::from(r"C:\ProgramData\AI-Root"),
+            user: PathBuf::from(r"C:\Users\Admin\AppData\Local\AI-Root"),
+        };
+        assert!(user_layer_note(&q).is_none());
+    }
 
     /// 构造完全隔离的路径集合（不依赖进程级环境变量，避免并行测试互相干扰）
     fn tmp_paths(tag: &str) -> Paths {
