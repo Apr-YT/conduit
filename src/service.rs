@@ -34,33 +34,40 @@ fn deploy_dir() -> std::path::PathBuf {
 
 /// 将自身部署到 [`deploy_dir`] 并在 C:\Windows 写入 AI-Root.cmd 包装器，
 /// 使 AI-Root 在任意目录、任意身份（含智能体非交互进程）下均可直接调用。
-/// 返回服务应指向的可执行文件路径（部署成功返回部署副本，失败回退到当前 exe）。
-fn deploy_global(src_exe: &std::path::Path) -> std::path::PathBuf {
+/// 返回服务应指向的可执行文件路径。
+///
+/// ⚠ 部署失败**不得回退到源 exe**。旧实现 `return src_exe` 是 fail-open：
+/// 安装通常在 `Downloads` / `target\release\` 下执行，回退意味着服务以 SYSTEM
+/// 从用户可写目录加载二进制 —— 该用户此后替换文件即可提权到 SYSTEM，且完全
+/// 绕过令牌与签名门控。宁可安装失败。
+fn deploy_global(src_exe: &std::path::Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let dir = deploy_dir();
     let deploy_dir = dir.as_path();
     let deploy_exe = deploy_dir.join("AI-Root.exe");
-    if let Err(e) = std::fs::create_dir_all(deploy_dir) {
-        eprintln!("[warn] 无法创建部署目录 {}: {e}", deploy_dir.display());
-        return src_exe.to_path_buf();
+    std::fs::create_dir_all(deploy_dir).map_err(|e| {
+        format!(
+            "无法创建部署目录 {}: {e}。拒绝安装：回退到源路径会让服务以 SYSTEM \
+             从用户可写目录加载（等同把提权送给该目录的写者）。",
+            deploy_dir.display()
+        )
+    })?;
+    std::fs::copy(src_exe, &deploy_exe).map_err(|e| {
+        format!(
+            "无法复制可执行文件到 {}: {e}。拒绝安装：理由同上（源路径可能用户可写）。",
+            deploy_exe.display()
+        )
+    })?;
+    // 全局包装器只是命令行便利项，写不进去不影响服务安全边界，保持降级。
+    // 全局包装器：转发所有参数（%*）。C:\Windows 默认在系统 PATH 中，
+    // 写入后 AI-Root 在任意 shell / 任意身份下均可直接调用。
+    let wrapper = std::path::Path::new("C:\\Windows\\AI-Root.cmd");
+    let content = format!("@echo off\r\n\"{}\" %*\r\n", deploy_exe.display());
+    if let Err(e) = std::fs::write(wrapper, content) {
+        eprintln!("[warn] 无法写入全局包装器 {}: {e}", wrapper.display());
+    } else {
+        println!("[ok] 已部署全局命令: AI-Root (C:\\Windows\\AI-Root.cmd)");
     }
-    match std::fs::copy(src_exe, &deploy_exe) {
-        Ok(_) => {
-            // 全局包装器：转发所有参数（%*）。C:\Windows 默认在系统 PATH 中，
-            // 写入后 AI-Root 在任意 shell / 任意身份下均可直接调用。
-            let wrapper = std::path::Path::new("C:\\Windows\\AI-Root.cmd");
-            let content = format!("@echo off\r\n\"{}\" %*\r\n", deploy_exe.display());
-            if let Err(e) = std::fs::write(wrapper, content) {
-                eprintln!("[warn] 无法写入全局包装器 {}: {e}", wrapper.display());
-            } else {
-                println!("[ok] 已部署全局命令: AI-Root (C:\\Windows\\AI-Root.cmd)");
-            }
-            deploy_exe
-        }
-        Err(e) => {
-            eprintln!("[warn] 无法复制可执行文件到 {}: {e}", deploy_exe.display());
-            src_exe.to_path_buf()
-        }
-    }
+    Ok(deploy_exe)
 }
 
 /// 配置 SCM 失败恢复策略：服务异常终止（7034）后按 60s/300s/600s 间隔自动重启，
@@ -125,7 +132,7 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CREATE_SERVICE)?;
     let src_exe = std::env::current_exe()?;
     // 部署全局副本并写入包装器（服务指向部署副本，便于后续统一升级）
-    let exe_path = deploy_global(&src_exe);
+    let exe_path = deploy_global(&src_exe)?;
 
     let info = ServiceInfo {
         name: OsString::from(common::SERVICE_NAME),
@@ -156,9 +163,18 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
     // 任何一步失败都必须终止安装（fail closed）：宁可不装，也不留一个
     // 「服务已注册但权限可疑」的中间状态。
     common::ensure_token()?;
-    // 持久化安装用户 SID，注入管道 SDDL，使智能体（该用户身份）可无人值守连管道拿 SYSTEM
-    if let Some(sid) = common::get_user_sid() {
-        common::save_user_sid(&sid);
+    // 持久化安装用户 SID，注入管道 SDDL，使智能体（该用户身份）可无人值守连管道拿 SYSTEM。
+    // 取不到 SID 或写入失败都必须终止安装：静默降级会让管道/数据目录退化成
+    // 「INTERACTIVE 组可访问」，等于把 SYSTEM 凭据发给所有交互登录用户。
+    match common::get_user_sid() {
+        Some(sid) => common::save_user_sid(&sid).map_err(|e| {
+            format!("持久化安装用户 SID 失败，拒绝安装（否则令牌将对所有交互用户可读）：{e}")
+        })?,
+        None => {
+            return Err("无法解析当前用户 SID，拒绝安装（管道 ACL 会退化为对 INTERACTIVE 开放）"
+                .to_string()
+                .into())
+        }
     }
     common::set_enabled(true)?;
 
@@ -806,8 +822,11 @@ fn service_run() -> Result<(), Box<dyn std::error::Error>> {
     // 停止事件：控制处理器置位它，管道主循环的监控线程据此中断阻塞并退出。
     // 用于解决 ConnectNamedPipe 阻塞导致 Stop-Service 无法终止服务的问题。
     let stop_event = unsafe { winapi_raw::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-    if stop_event == winapi_raw::INVALID_HANDLE_VALUE {
-        return Err("CreateEventW 失败".into());
+    // CreateEventW 失败返回 NULL，**不是** INVALID_HANDLE_VALUE（那是 CreateFileW 的约定）。
+    // 只判 -1 会让「事件句柄无效」漏过去：监控线程立即返回、主循环永不退出，
+    // Stop-Service 卡在 Stop Pending —— 与下面这套停止路径的目的正相反。
+    if stop_event.is_null() || stop_event == winapi_raw::INVALID_HANDLE_VALUE {
+        return Err("CreateEventW 失败（返回空句柄）".into());
     }
     // HANDLE 不是 Send，无法直接跨线程；以 usize 整数形式交给控制处理器闭包（原事件指向同一内核对象）
     let svc_stop_event = stop_event as usize;
@@ -836,12 +855,14 @@ fn service_run() -> Result<(), Box<dyn std::error::Error>> {
         process_id: None,
     })?;
 
-    // 确保令牌与默认启用
-    // 服务启动：令牌与 ACL 不可用时**拒绝启动**（fail closed）。
+    // 确保令牌与数据目录 ACL：不可用时**拒绝启动**（fail closed）。
     // 用 `.ok()` 吞掉错误，等于「权限异常也照常提供 SYSTEM 中继」。
     common::ensure_token()
         .map_err(|e| format!("令牌/ACL 初始化失败，拒绝启动：{e}"))?;
-    common::set_enabled(true).map_err(|e| format!("启用标志/ACL 初始化失败，拒绝启动：{e}"))?;
+    /* 启用状态是运维的持久决定（`AI-Root disable` 就是删掉 enabled.flag）。
+     * 服务启动只能「维持现状 + 补 ACL」，**不能**重建 flag —— 否则停一下再启动就把
+     * disable 静默撤销了，kill switch 形同虚设（旧实现正是无条件 set_enabled(true)）。 */
+    common::ensure_service_acl().map_err(|e| format!("数据目录 ACL 初始化失败，拒绝启动：{e}"))?;
 
     // 运行管道服务，直到收到 stop 事件（监控线程会中断阻塞的 ConnectNamedPipe）
     server::run_pipe_server(stop_event).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;

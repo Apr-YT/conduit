@@ -604,7 +604,7 @@ fn handle_client(mut file: File) {
             send_decision_err(
                 &mut file,
                 &format!(
-                    "策略拒绝（规则 {}）：{}\n如需放行，请管理员调整 {}\\policy.json",
+                    "策略拒绝（规则 {}）：{}\n如需放行，请管理员调整 {}\\policy.toml",
                     verdict.rule_id, verdict.reason, data_dir.display()
                 ),
                 "deny",
@@ -696,11 +696,39 @@ fn handle_client(mut file: File) {
             "pid": caller_pid,
             "timestamp": chrono::Utc::now().to_rfc3339()
         }));
+        /* 直接 return 会让客户端永远等不到响应 —— 违反「一请求一响应」，
+         * 客户端只能吃自己的读超时（可能数百秒），且审计里没有 exec_done。
+         * 显式回一条错误，让调用方立刻知道该重试。 */
+        let resp = Response {
+            ok: false,
+            exit_code: r.exit_code,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: Some(format!(
+                "连接存活时间超过上限（{} ms），本次结果未回传；请重新发起请求",
+                max_connection_duration.as_millis()
+            )),
+            truncated: r.truncated,
+            run_id: Some(run_id.clone()),
+            duration_ms: Some(duration_ms),
+            caller: Some(caller.clone()),
+            timed_out: true,
+            protocol_version: Some(protocol::PROTOCOL_VERSION),
+            decision: Some("deny".to_string()),
+            rule_id: Some("connection-timeout".to_string()),
+            reason: Some("连接生命周期预算耗尽".to_string()),
+            confirmation_id: None,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&resp) {
+            let _ = protocol::write_frame(&mut file, &bytes);
+        }
         return;
     }
 
     // GUI 实时信息流：先截取输出预览（必须在下方所有权移动 r.stdout 之前完成）
-    let out_preview: String = r.stdout.chars().take(200).collect();
+    // 出参同样要脱敏：`env` / `net user` / `git config --list` 这类输出本身就带凭据，
+    // 未脱敏的预览会长期留在 logs\events.jsonl 并被 `AI-Root tail` 展示。
+    let out_preview: String = common::redact(&r.stdout).chars().take(200).collect();
 
     let resp = Response {
         ok: r.error.is_none() && !r.timed_out,
@@ -1053,12 +1081,24 @@ fn restart_service(name: &str) -> exec::ExecResult {
 }
 
 /// 前台（测试）模式：持续接受连接，直到进程被终止
+///
+/// 与 `service_run` 的唯一差别：前台模式是**以调用者身份**运行的开发入口（不注册服务、
+/// 不是 SYSTEM），因此允许它首次创建 enabled.flag，否则在未 install 的机器上
+/// `AI-Root server` 会连一条请求都不受理。真正的服务进程不重建该标志 ——
+/// 那是运维停用（删 flag）后唯一可靠的生效方式。
 pub fn run_pipe_server_forever() {
-    let tok = common::read_or_create_token();
-    common::cache_token(tok);
+    /* 先加固目录 ACL / 建启用标志，再读令牌 —— 顺序与 run_pipe_server 一致：
+     * ensure_token 会复验目录 DACL，ACL 还没固化时先读会让复验失败。 */
     if let Err(e) = common::set_enabled(true) {
         // 前台模式：启用标志/ACL 失败也必须显式告警（原先静默吞错）
         eprintln!("[AI-Root] 警告：启用标志或目录 ACL 设置失败: {e}");
+    }
+    match common::read_or_create_token() {
+        Ok(tok) => common::cache_token(tok),
+        Err(e) => {
+            eprintln!("[AI-Root][FATAL] 令牌初始化失败，拒绝启动：{e}");
+            std::process::exit(1);
+        }
     }
     println!("[AI-Root] 前台管道服务已启动: {}", common::pipe_name());
     loop {
@@ -1103,9 +1143,6 @@ fn dispatch_connection(handle: winapi_raw::HANDLE) {
 /// 使用时再 cast 回 HANDLE。Mutex 取锁统一用 `unwrap_or_else(|e| e.into_inner())`
 /// 防止 poison 导致主循环 panic 拖垮进程。
 pub fn run_pipe_server(stop_event: winapi_raw::HANDLE) -> Result<(), String> {
-    let tok = common::read_or_create_token();
-    common::cache_token(tok);
-
     // 重新固化目录 ACL（/inheritance:r 断开继承 + 显式授予 SYSTEM:F / Admins:F / 安装用户:R），
     // 确保 SYSTEM 创建的事件文件可被安装用户读取。
     // ⚠ 服务以 LocalSystem 运行，此处 set_dir_acl 内部的 granted_user_sid() 会读 sid.txt
@@ -1113,6 +1150,10 @@ pub fn run_pipe_server(stop_event: winapi_raw::HANDLE) -> Result<(), String> {
     //   （线上故障，见 common.rs::select_grant_sid 文档）。
     // ⚠ fail-closed：ACL 是令牌保密性的唯一边界。设置或校验失败时**不进入主循环**，
     // 让服务启动失败（SCM 记 7034/1053），而不是带着可疑权限继续监听管道。
+    //
+    // ⚠ 顺序：**必须先加固 ACL，再读/建令牌**。`ensure_token` 在「令牌已存在」分支会复验
+    //   目录 DACL，若此时 ACL 还是继承来的宽松状态，复验失败 → 空串被当成令牌缓存 →
+    //   服务照常监听管道，但每个客户端都「令牌鉴权失败」，日志里完全看不出是 ACL 问题。
     let dir = common::data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         let msg = format!("创建数据目录失败 {}: {e}", dir.display());
@@ -1128,6 +1169,8 @@ pub fn run_pipe_server(stop_event: winapi_raw::HANDLE) -> Result<(), String> {
         }));
         return Err(msg);
     }
+    let tok = common::read_or_create_token().map_err(|e| format!("令牌初始化失败（拒绝启动）：{e}"))?;
+    common::cache_token(tok);
 
     // 服务启动即写一条事件——确保 events.jsonl 按当前（含继承）DACL 被创建
     common::log_event(serde_json::json!({

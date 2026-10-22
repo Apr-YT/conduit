@@ -85,16 +85,20 @@ fn new_id() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// 参数绑定哈希：`sha256(op | describe)`，**刻意不含请求 ID**。
+/// 参数绑定哈希：`sha256(op | binding_material)`，**刻意不含请求 ID**。
 ///
 /// 不含 ID 是为了让「同一条命令重放」能匹配到批准；含 ID 会让每次重放都产生
-/// 新哈希，批准永远对不上。参数级绑定由 `describe()` 的完整内容保证。
+/// 新哈希，批准永远对不上。参数级绑定由 [`Action::binding_material`] 保证 ——
+/// **不再用 describe()**：那是空格拼接的展示串，不同 argv 切分可能撞同一段字节。
+/// 前缀 `v2` 表示编码方式已变：旧版本的 pending 请求会失配，需重新批准（一次性
+/// 语义下这是可接受的，且比沿用弱绑定安全）。
 pub fn request_hash_for(action: &Action<'_>) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
+    h.update(b"AIROOT-BIND-v2|");
     h.update(action.op_kind().as_str().as_bytes());
     h.update(b"|");
-    h.update(action.describe().as_bytes());
+    h.update(action.binding_material());
     h.finalize().iter().map(|b| format!("{b:02X}")).collect()
 }
 
@@ -130,7 +134,9 @@ pub fn create(
         caller_pid,
         op: action.op_kind().as_str().to_string(),
         target: target.map(|s| s.to_string()),
-        params: action.describe(),
+        // 落盘即脱敏：pending\*.req.json 会被 `AI-Root pending` / `approve` 原样打印，
+        // 且安装用户对该目录可读。明文口令（-pSecret / URL 内嵌凭据）不该出现在这里。
+        params: crate::common::redact(&action.describe()),
         request_hash: hash,
         risk: risk_note(action),
     };

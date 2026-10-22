@@ -186,9 +186,62 @@ impl Action<'_> {
         }
     }
 
-    /// 用于审计与确认请求的可读描述（不含令牌；命令参数由调用方脱敏）
-    pub fn describe(&self) -> String {
+    /// 参数绑定用的规范化字节串 —— 给哈希用，**不是**给人看的。
+    ///
+    /// 不能拿 `describe()` 当哈希输入：它是空格拼接的展示串，
+    /// `argv=["tool","a b"]` 与 `argv=["tool","a","b"]` 会产出同一段字节。
+    /// 管理员批准了前者，重放后者就命中了同一次批准 —— 人工确认这道唯一真边界被绕过。
+    /// 这里对每个字段做「8 字节长度前缀 + 内容」编码，保证映射单射：
+    /// 任意两个不同的 Action 必然得到不同的字节串。
+    pub fn binding_material(&self) -> Vec<u8> {
+        fn push(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let mut out = Vec::new();
         match self {
+            Action::Op { op, target } => {
+                push(&mut out, b"op");
+                push(&mut out, op.as_str().as_bytes());
+                push(&mut out, target.map(|t| t.as_bytes()).unwrap_or(b"-"));
+            }
+            Action::Argv {
+                program,
+                args,
+                cwd,
+            } => {
+                push(&mut out, b"argv");
+                push(&mut out, program.as_bytes());
+                push(&mut out, &(args.len() as u64).to_le_bytes());
+                for a in args.iter() {
+                    push(&mut out, a.as_bytes());
+                }
+                /* cwd 用「有/无」标记 + 长度前缀区分：None 与 Some("") 不能撞同一段字节 */
+                match cwd {
+                    Some(c) => {
+                        push(&mut out, b"1");
+                        push(&mut out, c.as_bytes());
+                    }
+                    None => push(&mut out, b"0"),
+                }
+            }
+            Action::Shell { command, cwd } => {
+                push(&mut out, b"shell");
+                push(&mut out, command.as_bytes());
+                match cwd {
+                    Some(c) => {
+                        push(&mut out, b"1");
+                        push(&mut out, c.as_bytes());
+                    }
+                    None => push(&mut out, b"0"),
+                }
+            }
+        }
+        out
+    }
+
+    /// 用于审计与确认请求的可读描述（不含令牌；命令参数由调用方脱敏）
+    pub fn describe(&self) -> String {        match self {
             Action::Op { op, target } => match target {
                 Some(t) => format!("op={} target={}", op.as_str(), t),
                 None => format!("op={}", op.as_str()),
@@ -329,7 +382,7 @@ impl Rule {
                     }
                 }
                 for bad in &self.arg_forbid {
-                    if args.iter().any(|a| a == bad) {
+                    if args.iter().any(|a| arg_hits_forbidden(a, bad)) {
                         return false;
                     }
                 }
@@ -931,6 +984,33 @@ fn program_basename(program: &str) -> String {
 }
 
 /// 程序名比较：规则里的 `program` 与请求 program 的 basename 相等
+/// 判断一个参数是否命中「禁止 token」。
+///
+/// 只做精确相等是不够的：getopt 允许短选项与值粘连，`-c` 被禁之后
+/// `python -cprint(1)` 仍会被 CPython 解释成「-c + code」并执行 —— 这是实际存在的
+/// 策略绕过（`arg_forbid: ["-c"]` 看起来禁了内联脚本，实际没禁）。
+/// 因此：
+///   - 短选项（`-x`）按前缀匹配，覆盖 `-cprint(1)` / `-e"code"` 这类粘连写法；
+///   - 长选项（`--xxx`）只认 `--xxx` 与 `--xxx=值`（`--evalx` 不是合法写法）。
+///
+/// 代价是极少数以被禁短选项开头的合法参数会被连坐拒绝 —— 安全侧取 fail-close。
+fn arg_hits_forbidden(arg: &str, bad: &str) -> bool {
+    if arg == bad {
+        return true;
+    }
+    if let Some(rest) = bad.strip_prefix("--") {
+        let _ = rest;
+        return arg
+            .strip_prefix(bad)
+            .map(|r| r.starts_with('='))
+            .unwrap_or(false);
+    }
+    if bad.starts_with('-') && bad.len() == 2 {
+        return arg.starts_with(bad);
+    }
+    false
+}
+
 fn program_eq(rule_program: &str, action_program: &str) -> bool {
     program_basename(rule_program) == program_basename(action_program)
 }
@@ -990,10 +1070,39 @@ impl PolicyFile {
                     return Err(format!("规则 {} 的 program_path 必须是绝对路径", r.id));
                 }
             }
-            for root in r.cwd_roots.iter().chain(self.workspace_roots.iter()) {
+            for root in &r.cwd_roots {
                 if !Path::new(root).is_absolute() {
                     return Err(format!("目录根必须是绝对路径: {root}"));
                 }
+            }
+            /* target 只对结构化操作（Action::Op）有意义。写在 argv / shell 规则上时
+             * Rule::matches 根本不看它 —— 结果是 allow 规则变成「任意 argv 全放行」，
+             * deny 规则变成「永不命中」。两者都不会报错，只表现为行为与配置不符，
+             * 属于最难排查的 fail-open，因此在加载期直接拒绝。 */
+            if r.target.is_some() {
+                match r.op {
+                    Some(OpKind::RunArgv) | Some(OpKind::RunShell) => {
+                        return Err(format!(
+                            "规则 {} 的 target 对 argv/shell 动作不生效；请改用 program / program_path / arg_prefix / arg_forbid 约束",
+                            r.id
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "规则 {} 设置了 target 却没有 op，target 不会生效",
+                            r.id
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        /* workspace_roots 是全局字段，必须在循环外校验：旧实现把它嵌在 rules 循环里，
+         * 规则为空时完全不检查绝对路径 —— 相对路径能通过 config check，随后
+         * path_under_any_ci 恒 false，Balanced 模式下所有请求静默变成 Confirm。 */
+        for root in &self.workspace_roots {
+            if !Path::new(root).is_absolute() {
+                return Err(format!("workspace_roots 必须是绝对路径: {root}"));
             }
         }
         for p in &self.trusted_publishers {
@@ -1216,6 +1325,115 @@ mod tests {
             cwd: None,
         };
         p.evaluate(&act, &[])
+    }
+
+    // ---------- arg_forbid：粘连写法 ----------
+
+    #[test]
+    fn forbidden_short_option_matches_glued_form() {
+        // getopt 允许短选项与值粘连：`python -cprint(1)` 等价于 `python -c print(1)`。
+        // 只做 `a == bad` 的精确比较会把这条绕过完全放过去。
+        assert!(arg_hits_forbidden("-c", "-c"));
+        assert!(arg_hits_forbidden("-cprint(1)", "-c"));
+        assert!(arg_hits_forbidden("-e\"x\"", "-e"));
+        // 长选项只认精确与 `=值`
+        assert!(arg_hits_forbidden("--eval=x", "--eval"));
+        assert!(!arg_hits_forbidden("--evalx", "--eval"));
+        // 不误伤普通参数
+        assert!(!arg_hits_forbidden("script.py", "-c"));
+        assert!(!arg_hits_forbidden("--color", "-c"));
+    }
+
+    #[test]
+    fn glued_inline_python_is_not_auto_allowed() {
+        let p = policy();
+        let d1 = eval_argv(&p, "python", &["-c", "print(1)"]);
+        assert_eq!(
+            d1.decision,
+            Decision::Confirm,
+            "分离写法 -c 必须落到默认确认: {}",
+            d1.reason
+        );
+        let d2 = eval_argv(&p, "python", &["-cprint(1)"]);
+        assert_eq!(
+            d2.decision,
+            Decision::Confirm,
+            "粘连写法 -cprint(1) 不得被 allow-dev-python 自动放行: {}",
+            d2.reason
+        );
+        // 普通脚本执行仍按默认策略自动允许（不误伤正常用法）
+        let d3 = eval_argv(&p, "python", &["build.py"]);
+        assert_eq!(d3.decision, Decision::Allow, "普通脚本应保持自动允许");
+    }
+
+    // ---------- 参数绑定：哈希输入的编码必须单射 ----------
+
+    #[test]
+    fn binding_material_distinguishes_argv_split() {
+        let one = vec!["a b".to_string()];
+        let two = vec!["a".to_string(), "b".to_string()];
+        let act1 = Action::Argv {
+            program: "tool",
+            args: &one,
+            cwd: None,
+        };
+        let act2 = Action::Argv {
+            program: "tool",
+            args: &two,
+            cwd: None,
+        };
+        // describe() 对这两者会给出同一串（空格拼接的固有歧义）；
+        // binding_material 必须区分开，否则批准一份就等于批准另一份。
+        assert_eq!(act1.describe(), act2.describe());
+        assert_ne!(act1.binding_material(), act2.binding_material());
+    }
+
+    #[test]
+    fn binding_material_distinguishes_missing_and_empty_cwd() {
+        let args = vec!["x".to_string()];
+        let a = Action::Argv {
+            program: "tool",
+            args: &args,
+            cwd: None,
+        };
+        let b = Action::Argv {
+            program: "tool",
+            args: &args,
+            cwd: Some(""),
+        };
+        assert_ne!(a.binding_material(), b.binding_material());
+    }
+
+    // ---------- 加载期校验 ----------
+
+    #[test]
+    fn validate_rejects_target_on_argv_rule() {
+        let mut f = PolicyFile::default_autonomy();
+        f.rules.push(Rule {
+            id: "bad-target".into(),
+            decision: Decision::Allow,
+            op: Some(OpKind::RunArgv),
+            program: Some("git".into()),
+            program_path: None,
+            arg_prefix: vec![],
+            arg_forbid: vec![],
+            target: Some("*".into()), // 对 argv 不生效 → 会被静默忽略
+            cwd_roots: vec![],
+            note: None,
+        });
+        let err = f.validate().expect_err("argv 规则上的 target 必须被拒绝");
+        assert!(err.contains("target"), "错误信息应点明 target: {err}");
+    }
+
+    #[test]
+    fn validate_checks_workspace_roots_even_without_rules() {
+        let mut f = PolicyFile::default_autonomy();
+        f.rules.clear();
+        f.workspace_roots = vec!["relative/dir".into()];
+        assert!(
+            f.validate().is_err(),
+            "rules 为空时也必须校验 workspace_roots 的绝对路径"
+        );
     }
 
     // ---------- 默认策略：低风险自动允许 ----------

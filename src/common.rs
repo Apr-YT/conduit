@@ -424,19 +424,43 @@ pub fn user_sid_path() -> PathBuf {
 
 /// 持久化安装用户的 SID（仅在 install 阶段、以管理员身份解析，此时 whoami 返回的是真实用户，
 /// 而非 LocalSystem）。服务运行时（SYSTEM 身份）禁止调用本函数，否则会错误写入 S-1-5-18。
-pub fn save_user_sid(sid: &str) {
-    let _ = std::fs::write(user_sid_path(), sid);
+///
+/// 必须先建 `state\` 目录再写：`install` 的执行顺序是 ensure_token → save_user_sid →
+/// set_enabled，而 `state\` 直到 set_enabled 才被创建。旧实现用 `let _ =` 吞掉写入失败，
+/// 于是**全新机器首次安装时 sid.txt 必然写不进去**，服务端 `granted_user_sid()` 拿到 None
+/// 后退化成给 INTERACTIVE 组授权 —— 令牌变成对所有交互登录用户可读。
+pub fn save_user_sid(sid: &str) -> io::Result<()> {
+    let p = user_sid_path();
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&p, sid)
 }
 
-/// 构造管道安全描述符（SDDL）。
-/// 基础授权：SYSTEM / Administrators / Interactive 均可连。
-/// 若已持久化安装用户 SID，则追加该 SID 的完全访问，确保智能体（以该用户身份运行，
-/// 可能非交互登录）也能稳定连接，实现无人值守的 SYSTEM 命令中继。
+/// 管道安全描述符（SDDL）。基础授权：SYSTEM / Administrators / 安装用户。
+///
+/// ⚠ 交互用户（IU）**不能**再拿 `FA`。`FA` 含 `FILE_CREATE_PIPE_INSTANCE`
+/// （管道对象上就是访问位 0x0004），于是任意登录用户都能建一个同名
+/// `\\.\pipe\AI-Root` 实例等着客户端连上来 —— 客户端 `CreateFileW` 会连到空闲实例，
+/// 明文令牌帧就落到攻击者手里，等于本地普通用户提权到 SYSTEM。
+/// 这里给的是「读 + 写」精确掩码 `0x12019B`
+/// （SYNCHRONIZE | READ_CONTROL | FILE_READ/WRITE_DATA | FILE_READ/WRITE_EA |
+///   FILE_READ/WRITE_ATTRIBUTES），不含 0x0004，客户端读写管道够用。
+///
+/// 未在真实「服务 + 普通用户」环境验证过：改动后须在测试机确认
+/// `AI-Root run whoami` 仍能连通（安装用户身份），再确认另一个普通用户创建
+/// 同名管道实例被拒绝。
 pub fn pipe_sddl() -> String {
-    let mut s = String::from("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;IU)");
+    let mut s = String::from("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019b;;;IU)");
     if let Ok(sid) = std::fs::read_to_string(user_sid_path()) {
         let sid = sid.trim();
-        if sid.starts_with("S-1-") {
+        /* SID 会被直接拼进 SDDL：只校验 S-1- 前缀不够 ——
+         * 写成 `S-1-5-21-...)(A;;FA;;;WD` 就能注入一条任意 ACE。
+         * 这里限制字符集，注入面直接消失。 */
+        if sid.starts_with("S-1-")
+            && sid.len() <= 184
+            && sid.chars().all(|c| c.is_ascii_digit() || c == '-')
+        {
             s.push_str(&format!("(A;;FA;;;{})", sid));
         }
     }
@@ -971,8 +995,13 @@ pub fn read_token() -> Option<String> {
 }
 
 /// 读取或创建令牌（服务启动时调用，保证自恢复）
-pub fn read_or_create_token() -> String {
-    ensure_token().unwrap_or_default()
+/// 读取或创建令牌。**不吞错误**。
+///
+/// 旧实现是 `ensure_token().unwrap_or_default()`：`ensure_token` 失败（目录 ACL 不安全 /
+/// 磁盘满 / 权限不足）时返回空串，服务把它当令牌缓存并照常监听管道，然后每个客户端都
+/// 得到「令牌鉴权失败」—— 现场完全看不出根因是 ACL。失败必须让调用方决定是否继续启动。
+pub fn read_or_create_token() -> io::Result<String> {
+    ensure_token()
 }
 
 /// 填充进程内令牌缓存（兼容旧调用；服务启动时调用，缓存 mtime 与文件一致）
@@ -1039,6 +1068,18 @@ pub fn is_enabled() -> bool {
 /// 设置启用状态
 ///
 /// ⚠ ACL 失败必须上报，不能静默吞错。
+/// 服务启动路径专用：补齐数据目录 ACL，但**不触碰** enabled.flag。
+///
+/// 用 `set_enabled(true)` 代替本函数会让服务每次重启都把启用标志重建一次 ——
+/// 而 `AI-Root disable` 的语义就是删掉这个标志。结果：disable 只是一个「直到下次
+/// 重启」的临时状态，kill switch 不构成安全控制。启用状态的存废只由安装与
+/// 管理命令决定，服务只负责维持现状。
+pub fn ensure_service_acl() -> Result<(), AclError> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| AclError(format!("创建数据目录失败: {e}")))?;
+    set_dir_acl(&dir)
+}
+
 pub fn set_enabled(enabled: bool) -> Result<(), AclError> {
     let flag = enabled_flag_path();
     if enabled {
@@ -1095,11 +1136,37 @@ pub fn redact(s: &str) -> String {
             mask_next = false;
             continue;
         }
+        /* URL 内嵌凭据：postgres://user:pass@host/db —— 没有任何 '-' 或 '='，
+         * 上面的键名匹配完全看不到它。只遮 userinfo 里的口令部分。 */
+        if let (Some(scheme), Some(at)) = (tok.find("://"), tok.rfind('@')) {
+            if at > scheme + 3 {
+                let userinfo = &tok[scheme + 3..at];
+                if let Some(colon) = userinfo.find(':') {
+                    out.push(format!(
+                        "{}://{}:***@{}",
+                        &tok[..scheme],
+                        &userinfo[..colon],
+                        &tok[at + 1..]
+                    ));
+                    continue;
+                }
+            }
+        }
         // key=value
         if let Some(pos) = tok.find('=') {
             let key = tok[..pos].trim_start_matches('-').to_ascii_lowercase();
             if KEYS.iter().any(|k| key.contains(k)) {
                 out.push(format!("{}=***", &tok[..pos]));
+                continue;
+            }
+        }
+        /* 短选项粘连：`-pSecret123`（mysql / mysqldump 的标准写法）。
+         * 这里 bare 是 "psecret123"，既不是单独的 p 也不是任何键名，
+         * 旧实现会把它原样写进审计日志 —— 口令明文永久留存。 */
+        if tok.len() > 2 && tok.starts_with('-') && !tok.starts_with("--") {
+            let short = &tok[1..2];
+            if short.eq_ignore_ascii_case("p") {
+                out.push(format!("-{short}***"));
                 continue;
             }
         }
@@ -1128,13 +1195,17 @@ pub fn now_str() -> String {
 /// 超 2MB 自动轮转（改名 .1，避免无限增长）。优先走常驻缓冲句柄（无逐次 Open+Append 开销），
 /// 句柄不可用时回退旧逻辑逐次写。
 pub fn log_exec(caller: &str, pid: u32, command: &str, exit_code: i32) {
+    /* 命令文本是不可信输入：鉴权失败的请求也会走到这里记一条，
+     * 客户端只要在 command 里塞 "\n[2026-01-01 ...] caller=SYSTEM exit=0 cmd=..."，
+     * 就能在自己的日志行之后伪造出任意一整行审计记录。落盘前把控制字符转义掉。 */
+    let escaped = escape_log_inline(command);
     let line = format!(
         "[{}] caller={} pid={} exit={} cmd={}\n",
         now_str(),
-        caller,
+        escape_log_inline(caller),
         pid,
         exit_code,
-        command
+        escaped
     );
     if let Some(lg) = logger() {
         if let Ok(mut w) = lg.exec.lock() {
@@ -1143,6 +1214,21 @@ pub fn log_exec(caller: &str, pid: u32, command: &str, exit_code: i32) {
         }
     }
     append_with_rotate(exec_log_path(), line.as_bytes());
+}
+
+/// 把会破坏「一行一条记录」的字符替换成可见转义。
+/// 只处理 CR/LF（真正的注入面）以及 ESC（终端转义序列），其余保持原样以免日志难读。
+fn escape_log_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{1b}' => out.push_str("\\e"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1463,6 +1549,22 @@ mod tests {
         assert!(!out.contains("abcdef123456"), "应遮蔽开关后的值: {out}");
         let out2 = redact("mysql -u root -p Hunter2");
         assert!(!out2.contains("Hunter2"), "应遮蔽 -p 后面的值: {out2}");
+    }
+
+    #[test]
+    fn redact_masks_glued_and_url_credentials() {
+        // 1) 短选项粘连：mysql/mysqldump 的标准写法，无空格、无 '='
+        let out = redact("mysqldump -u root -pSecret123 db");
+        assert!(!out.contains("Secret123"), "粘连 -p 后面的口令必须被遮蔽: {out}");
+        assert!(out.contains("-p***"), "应保留开关名: {out}");
+
+        // 2) URL 内嵌凭据：既没有 '-' 也没有 '='
+        let out = redact("psql postgres://user:pw123456@db.local/app");
+        assert!(!out.contains("pw123456"), "URL 里的口令必须被遮蔽: {out}");
+        assert!(out.contains("postgres://user:***@db.local/app"), "只遮口令段: {out}");
+
+        // 3) 短选项粘连规则不能把长选项当目标
+        assert_eq!(redact("cargo test --release"), "cargo test --release");
     }
 
     #[test]

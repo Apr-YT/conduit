@@ -93,24 +93,26 @@ if ($vi.FileVersion -or $vi.ProductName) {
 # ------------------------------------------------------------
 $isSigned = $false
 $sigText = ""
-$sig = Invoke-AiRoot -Exe $exePath -Arguments @("signature", $exePath)
-if ($sig.Output) {
-    $sigText = $sig.Output
-    # 判据只用「明确通过」的措辞，避免把「未通过」误判成通过。
-    if ($sigText -match "信任链\s*[:：]\s*通过" -or $sigText -match "签名验证通过") {
-        $isSigned = $true
-    }
+
+# 判定必须由**安装器自己**查 Authenticode，不能看被安装对象自报的文本：
+# 旧实现调用 `$exePath signature $exePath` 并匹配其 stdout 里的「信任链: 通过」，
+# 于是任何 PE 只要打印这一行就能骗过 -StrictSignature；更糟的是这一步会以
+# 管理员身份**执行**尚未验证的二进制。现在校验过程完全不运行待安装程序。
+$auth = $null
+try { $auth = Get-AuthenticodeSignature -FilePath $exePath -ErrorAction Stop } catch { $auth = $null }
+if ($auth -and $auth.Status -eq 'Valid') {
+    $isSigned = $true
+    $sigText = "签名者: $($auth.SignerCertificate.Subject)`r`n状态: $($auth.Status)（Windows 信任链）"
 }
 
 if ($isSigned) {
-    Write-Ok "Authenticode 签名校验通过"
+    Write-Ok "Authenticode 签名校验通过（Windows 信任链）"
+    if ($sigText) { foreach ($line in ($sigText -split "`r?`n")) { if ($line.Trim()) { Write-Info $line } } }
 } else {
     if ($StrictSignature) {
-        Write-Bad "未通过 Authenticode 签名校验，-StrictSignature 已启用，拒绝安装。"
-        # 逐行输出，避免整段签名报告被 [string] 参数用空格拼成一行难以阅读
-        foreach ($line in ($sigText -split "`r?`n" | Select-Object -First 8)) {
-            if ($line.Trim()) { Write-Info $line }
-        }
+        $st = if ($auth) { $auth.Status } else { "无法读取签名" }
+        Write-Bad "未通过 Authenticode 签名校验（状态: $st），-StrictSignature 已启用，拒绝安装。"
+        Write-Info "拒绝发生在执行该二进制之前 —— 校验过程本身不运行待安装程序。"
         exit 1
     }
     Write-Warn "该二进制没有可验证的 Authenticode 嵌入签名（本地自编译属正常）"
