@@ -20,8 +20,20 @@ use crate::common;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// 进程退出（或被 taskkill）后，等读线程把管道读到 EOF 的宽限。
+///
+/// 孙进程继承了 stdout 写端时，管道不会随直接子进程结束而关闭 ——
+/// 原实现直接 `join()` 会永久阻塞，槽位不释放，8 次之后中继彻底不可用。
+/// 超过这个时间就取已读到的部分、标记截断，不再等（读线程 detach）。
+const PIPE_DRAIN_GRACE_MS: u64 = 500;
+
+/// 管道缓冲：读线程边读边追加，主线程超时后也能取到已读到的部分。
+type PipeShared = Arc<Mutex<(Vec<u8>, bool)>>;
 
 pub struct ExecResult {
     pub exit_code: i32,
@@ -406,14 +418,11 @@ fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
     // 取出 stdout/stderr 管道，交给读取线程（各自截断至 OUTPUT_LIMIT）
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_t = thread::spawn(move || {
-        let (buf, truncated) = drain_pipe(stdout_pipe);
-        (decode_output(&buf), truncated)
-    });
-    let err_t = thread::spawn(move || {
-        let (buf, truncated) = drain_pipe(stderr_pipe);
-        (decode_output(&buf), truncated)
-    });
+    // 读线程边读边写共享缓冲：主线程超时放弃时还能拿到已读到的部分
+    let out_shared: PipeShared = Arc::new(Mutex::new((Vec::new(), false)));
+    let err_shared: PipeShared = Arc::new(Mutex::new((Vec::new(), false)));
+    let out_rx = spawn_reader(stdout_pipe, out_shared.clone());
+    let err_rx = spawn_reader(stderr_pipe, err_shared.clone());
 
     // 轮询退出状态，超时则杀进程树
     let mut timed_out = false;
@@ -479,8 +488,22 @@ fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
         }
     };
 
-    let (stdout, out_trunc) = out_t.join().unwrap_or_default();
-    let (stderr, err_trunc) = err_t.join().unwrap_or_default();
+    // 读线程收尾：进程已退出（或被 taskkill），但**孙进程可能还占着管道写端**，
+    // 管道不关闭 → read 不返回 → join 永久阻塞。原实现就卡在这里，而且卡住的是
+    // 执行槽位（8 个槽全卡死 = 中继永久不可用）。现在是带 500ms 宽限的等待，
+    // 超时就取已读到的部分并标记截断，让本次调用正常返回。
+    let (stdout, out_trunc, out_stalled) = collect_reader(&out_shared, &out_rx);
+    let (stderr, err_trunc, err_stalled) = collect_reader(&err_shared, &err_rx);
+    if out_stalled || err_stalled {
+        common::log_event(serde_json::json!({
+            "type": "pipe_drain_timeout",
+            "stdout_stalled": out_stalled,
+            "stderr_stalled": err_stalled,
+            "grace_ms": PIPE_DRAIN_GRACE_MS,
+            "note": "孙进程仍持有管道写端，已取回部分输出",
+            "timestamp": chrono::Utc::now().to_rfc3339()
+        }));
+    }
 
     let exit_code = status.code().unwrap_or(-1);
     if exit_code != 0 {
@@ -514,6 +537,15 @@ fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
 /// 现改为超限后**继续排空管道（读到 EOF，丢弃超出的字节）**，让子进程自然跑完退出；
 /// 截断标记仅用于告知客户端输出被裁剪，超时判定完全由子进程真实退出状态决定。
 fn drain_pipe<R: Read>(pipe: Option<R>) -> (Vec<u8>, bool) {
+    drain_pipe_inner(pipe, |_, _| {})
+}
+
+/// 同 [`drain_pipe`]，但每读到一个非空增量就回调一次（供读线程同步到共享缓冲）。
+/// 回调拿到的是**本轮新增**的字节和"是否已发生截断"。
+fn drain_pipe_inner<R: Read, F>(pipe: Option<R>, mut on_chunk: F) -> (Vec<u8>, bool)
+where
+    F: FnMut(&[u8], bool),
+{
     let mut buf = Vec::with_capacity(common::OUTPUT_LIMIT.min(64 * 1024));
     let mut truncated = false;
     if let Some(mut p) = pipe {
@@ -529,6 +561,7 @@ fn drain_pipe<R: Read>(pipe: Option<R>) -> (Vec<u8>, bool) {
                         if buf.len() >= common::OUTPUT_LIMIT {
                             truncated = true;
                         }
+                        on_chunk(&chunk[..take], truncated);
                     } else {
                         // 已超出上限：继续消费并丢弃，排空管道让子进程自然退出
                         truncated = true;
@@ -539,6 +572,46 @@ fn drain_pipe<R: Read>(pipe: Option<R>) -> (Vec<u8>, bool) {
         }
     }
     (buf, truncated)
+}
+
+/// 启动一个读线程：把管道内容同步进共享缓冲，读完（或出错）时用 channel 通知。
+fn spawn_reader<R>(pipe: Option<R>, shared: PipeShared) -> mpsc::Receiver<()>
+where
+    R: Read + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let sink = shared.clone();
+        let (buf, truncated) = drain_pipe_inner(pipe, move |chunk, trunc| {
+            if let Ok(mut g) = sink.lock() {
+                g.0.extend_from_slice(chunk);
+                g.1 |= trunc;
+            }
+        });
+        // 用最终结果覆盖（truncated 可能在最后一次回调后仍被置位）
+        if let Ok(mut g) = shared.lock() {
+            g.0 = buf;
+            g.1 = truncated;
+        }
+        let _ = tx.send(());
+    });
+    rx
+}
+
+/// 等读线程收尾，带宽限。返回 (文本, 是否截断, 是否超时放弃)。
+fn collect_reader(shared: &PipeShared, rx: &mpsc::Receiver<()>) -> (String, bool, bool) {
+    match rx.recv_timeout(Duration::from_millis(PIPE_DRAIN_GRACE_MS)) {
+        Ok(()) => {
+            let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            (decode_output(&g.0), g.1, false)
+        }
+        Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
+            // 孙进程还占着管道写端：取已读到的部分，按截断处理，不再等。
+            // 读线程保持 detached（管道关闭后它自己结束）。
+            let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            (decode_output(&g.0), true, true)
+        }
+    }
 }
 
 /// 对传入 `cmd /C` 的单行命令做 cmd.exe 元字符转义。
@@ -669,6 +742,49 @@ fn encode_script(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{escape_cmd_meta, run_argv, run_command, run_script_file_in, truncate_utf8};
+
+    // ---------- 读线程收尾带宽限（AR-U2 回归）----------
+    //
+    // 原实现在这里直接 join()：孙进程继承了 stdout 写端、管道不关闭时，
+    // 读线程永远等不到 EOF，join 永久阻塞 → 执行槽位不释放，8 个槽全卡死
+    // 之后中继彻底不可用。下面两条锁住新行为。
+
+    #[test]
+    fn collect_reader_returns_partial_when_reader_stalls() {
+        let shared: super::PipeShared =
+            std::sync::Arc::new(std::sync::Mutex::new((b"partial-out".to_vec(), false)));
+        // 发送端不 drop 也不发信号，模拟"读线程还卡在 read 上"
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let t0 = std::time::Instant::now();
+        let (text, trunc, stalled) = super::collect_reader(&shared, &rx);
+        let dt = t0.elapsed();
+
+        assert!(stalled, "读线程未收尾时必须报告 stalled");
+        assert!(trunc, "被放弃的读取要标记截断，避免把半个输出当完整结果");
+        assert_eq!(text, "partial-out", "应取回已读到的部分");
+        assert!(
+            dt >= std::time::Duration::from_millis(super::PIPE_DRAIN_GRACE_MS - 50),
+            "不能不等就直接放弃（实测 {:?}）",
+            dt
+        );
+        assert!(
+            dt < std::time::Duration::from_millis(super::PIPE_DRAIN_GRACE_MS + 800),
+            "宽限必须有限（实测 {:?}）",
+            dt
+        );
+    }
+
+    #[test]
+    fn collect_reader_takes_full_result_when_reader_finishes() {
+        let shared: super::PipeShared =
+            std::sync::Arc::new(std::sync::Mutex::new((b"hello".to_vec(), false)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(()).unwrap();
+        let (text, trunc, stalled) = super::collect_reader(&shared, &rx);
+        assert_eq!(text, "hello");
+        assert!(!trunc, "正常收尾不应标记截断");
+        assert!(!stalled, "正常收尾不应标记 stalled");
+    }
 
     // ---------- UTF-8 安全截断（回归）----------
 
