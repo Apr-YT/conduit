@@ -561,5 +561,5 @@ v1.3.0 的 Release 产物含此缺陷，安装会失败，请使用 v1.3.1。
 
 ---
 
-[Unreleased]: https://github.com/Apr-YT/Ai-root/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/Apr-YT/Ai-root/releases/tag/v1.0.0
+[Unreleased]: https://gitee.com/wei-yetao/Conduit/compare/v1.0.0...HEAD
+[1.0.0]: https://gitee.com/wei-yetao/Conduit/releases/tag/v1.0.0
