@@ -713,6 +713,7 @@ Conduit/
 | [docs/构建说明.md](docs/构建说明.md) | 工具链自省、host≠target、资源嵌入、可复现性结论 |
 | [docs/测试说明.md](docs/测试说明.md) | 测试矩阵、变异验证记录、已知缺口 |
 | [docs/项目结构说明.md](docs/项目结构说明.md) | 目录结构与文件职责 |
+| [mcp/CONDUIT.md](mcp/CONDUIT.md) | 给 AI 助手的使用规则：何时该用、工具清单、出错排查 |
 | [docs/examples/使用示例.md](docs/examples/使用示例.md) | 多语言集成示例 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
 

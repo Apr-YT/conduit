@@ -17,6 +17,10 @@ Desktop.ini
 # 旧版部署脚本（已移出工作区，防止误提交）
 deploy.ps1
 
+# MCP 桥是零依赖 Node 脚本；将来若装依赖，不要把 node_modules 提交进来
+mcp/node_modules/
+mcp/package-lock.json
+
 # 调试符号
 *.pdb
 *.dll
