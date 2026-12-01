@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable%20%7C%20edition%202021-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg)](#平台支持)
-[![Tests](https://img.shields.io/badge/tests-204%20passed-brightgreen.svg)](#测试)
+[![Tests](https://img.shields.io/badge/tests-205%20passed-brightgreen.svg)](#测试)
 
 用命名管道把命令转交给 LocalSystem 服务执行，让非提权的智能体进程拿到 SYSTEM 权限，不需要 UAC 弹窗。装一次服务，之后靠一个共享令牌和一份服务端授权策略运行。
 
@@ -453,7 +453,11 @@ Conduit config path       # 各文件位置
   因为服务可能在无网环境启动。
 - 安装用户能停止服务（`GRGX` 含 STOP/START，为零 UAC 更新保留），因此存在 DoS 面。
 - 单行命令内的 `&` 和 `&&` 串联失效。批量场景用多行脚本或 `exec`。
-- 输出超过 1MB 截断，默认超时 60 秒（上限 10 分钟），并发上限 8。
+- `run --file` 只读 UTF-8 脚本，GBK 文件会直接报「stream did not contain valid UTF-8」；
+  先转码再用，或把命令写成多行参数（走 UTF-16 命令行，不落盘、不受文件编码影响）。
+- 输出超过 1MB 截断，默认超时 60 秒（上限 10 分钟）。
+- 并发上限 8。超出的请求**立即**被拒（`服务繁忙（并发超限）`），不排队；
+  批量调用要自己限流，或拿 `job` 串起来。
 - 构建产物不保证逐字节可复现，上游 `dlltool` 会写入时间戳，
   见 [docs/构建说明.md](docs/构建说明.md)。
 
@@ -598,7 +602,7 @@ bash build.sh
 cargo test --release --target x86_64-pc-windows-gnu
 ```
 
-共 204 个测试：
+共 205 个测试：
 
 | 模块 | 数量 | 覆盖内容 |
 |---|---|---|
@@ -607,7 +611,7 @@ cargo test --release --target x86_64-pc-windows-gnu
 | `config` | 25 | 三层合并优先级、用户层只能收紧、坏配置不放宽、布局迁移、TOML 严格字段 |
 | `common` | 15 | ACL 硬化与幂等、不把 SYSTEM 降级为只读、子目录递归硬化、二进制 DACL 校验、日志脱敏 |
 | `consent` | 13 | 批准内容绑定参数哈希、一次性消费、TTL 过期 |
-| `protocol` | 39 | `validate_request` 全字段边界、帧编解码、真实命名管道读写、未知字段拒绝 |
+| `protocol` | 40 | `validate_request` 全字段边界、帧编解码、真实命名管道读写、实例忙时的连接重试、未知字段拒绝 |
 | `server` | 32 | 恒定时间令牌比较、失败熔断与 SID 封禁、`handle_client` 端到端、确认重放 |
 | `signature` | 6 | WinVerifyTrust 调用、发布者指纹白名单、空信任根不接受任何签名 |
 | `service` | 4 | PE 架构识别、版本号解析与降级判断 |

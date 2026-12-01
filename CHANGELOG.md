@@ -110,7 +110,7 @@
 
 ### Tests
 
-- 204 passed（新增 explain/evaluate 一致性与 UTF-16 解码用例）。
+- 205 passed（新增 explain/evaluate 一致性、UTF-16 解码、管道实例忙时的连接重试用例）。
 
 
 ## [1.4.2] - 2026-10-21

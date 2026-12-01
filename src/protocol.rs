@@ -350,10 +350,18 @@ pub fn write_frame(file: &mut File, data: &[u8]) -> io::Result<()> {
 /// 与「实例忙（ERROR_PIPE_BUSY=231 / ERROR_SEM_TIMEOUT=121）」分开处理：
 /// 前者立即返回精准的「服务未运行」错误，后者才进入等待重试循环。
 pub fn connect_client() -> io::Result<File> {
+    connect_client_to(&common::pipe_name())
+}
+
+/// 同 [`connect_client`]，但显式指定管道名。
+///
+/// 测试用它连接自建管道：`connect_client` 读全局单例名，会连到真机正在运行的
+/// 中继服务上，既污染生产又无法构造「实例全忙」。
+fn connect_client_to(pipe: &str) -> io::Result<File> {
     use std::os::windows::io::{FromRawHandle, RawHandle};
     use std::time::Duration;
 
-    let name = common::to_wide(&common::pipe_name());
+    let name = common::to_wide(pipe);
     for attempt in 0..6 {
         let handle = unsafe {
             winapi_raw::CreateFileW(
@@ -922,6 +930,89 @@ mod tests {
         let srv = server_thread.join().unwrap().expect("服务端连接失败");
         let cli = unsafe { File::from_raw_handle(cli_h as _) };
         (srv, cli)
+    }
+
+    /// `connect_client` 在「实例全忙」时必须等待重试，而不是把忙直接抛给调用方。
+    ///
+    /// 构造：单实例管道先被一个客户端占满，服务端 150ms 后才补第二个实例。
+    /// 不重试的话，AI 并发调用 `Conduit exec` 会偶发「无法连接管道」。
+    #[test]
+    fn connect_client_waits_for_busy_instance_instead_of_failing() {
+        use std::time::{Duration, Instant};
+
+        fn create_instance(name: &str, max_instances: u32) -> winapi_raw::HANDLE {
+            let wide = common::to_wide(name);
+            unsafe {
+                winapi_raw::CreateNamedPipeW(
+                    wide.as_ptr(),
+                    winapi_raw::PIPE_ACCESS_DUPLEX,
+                    winapi_raw::PIPE_TYPE_BYTE | winapi_raw::PIPE_READMODE_BYTE,
+                    max_instances,
+                    65536,
+                    65536,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            }
+        }
+
+        let name = format!(r"\\.\pipe\CONDUIT-busy-{}-retry", std::process::id());
+        let wide = common::to_wide(&name);
+
+        // 1) 单实例管道，先被一个客户端占满
+        let h1 = create_instance(&name, winapi_raw::PIPE_UNLIMITED_INSTANCES);
+        assert_ne!(h1, winapi_raw::INVALID_HANDLE_VALUE, "创建测试管道失败");
+        let occupier = unsafe {
+            winapi_raw::CreateFileW(
+                wide.as_ptr(),
+                winapi_raw::GENERIC_READ | winapi_raw::GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                winapi_raw::OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            occupier,
+            winapi_raw::INVALID_HANDLE_VALUE,
+            "占用唯一实例失败 (last_err={})",
+            unsafe { winapi_raw::GetLastError() }
+        );
+
+        // 2) 服务端：完成首次连接，延迟后补第二个实例供等待方连接
+        //    HANDLE 是 *mut c_void（!Send），跨线程只传整数地址，线程内转回。
+        let name_for_server = name.clone();
+        let h1_addr = h1 as usize;
+        let server = std::thread::spawn(move || {
+            let h1 = h1_addr as winapi_raw::HANDLE;
+            unsafe { winapi_raw::ConnectNamedPipe(h1, std::ptr::null_mut()) };
+            std::thread::sleep(Duration::from_millis(150));
+            let h2 = create_instance(&name_for_server, winapi_raw::PIPE_UNLIMITED_INSTANCES);
+            if h2 != winapi_raw::INVALID_HANDLE_VALUE {
+                unsafe { winapi_raw::ConnectNamedPipe(h2, std::ptr::null_mut()) };
+                std::thread::sleep(Duration::from_millis(300));
+                unsafe { winapi_raw::CloseHandle(h2) };
+            }
+            unsafe { winapi_raw::CloseHandle(h1) };
+        });
+
+        // 3) 客户端：第一次 CreateFileW 必撞 ERROR_PIPE_BUSY，等待后应连上
+        let started = Instant::now();
+        let got = super::connect_client_to(&name);
+        let elapsed = started.elapsed();
+
+        unsafe { winapi_raw::CloseHandle(occupier) };
+        server.join().unwrap();
+
+        match got {
+            Ok(conn) => drop(conn),
+            Err(e) => panic!("实例忙时不应直接失败：{e}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "重试耗时 {elapsed:?}，超过预期"
+        );
     }
 
     #[test]
