@@ -1,4 +1,4 @@
-# AI-Root 配置架构审计（v1.1 现状）
+# Conduit 配置架构审计（v1.1 现状）
 
 > **历史记录（非当前行为依据）**
 >
@@ -37,15 +37,15 @@
 
 | 变量 | 读取点 | 影响 | 校验 |
 |---|---|---|---|
-| `AIROOT_DATA_DIR` | `common.rs:100` | 数据目录（令牌/日志/策略全部跟着走） | 无 |
-| `AIROOT_PIPE_NAME` | `common.rs:87` | 管道名 | 仅 trim 非空 |
-| `AIROOT_DEPLOY_DIR` | `service.rs:29` | `install` 的部署位置 | 仅 trim 非空 |
+| `CONDUIT_DATA_DIR` | `common.rs:100` | 数据目录（令牌/日志/策略全部跟着走） | 无 |
+| `CONDUIT_PIPE_NAME` | `common.rs:87` | 管道名 | 仅 trim 非空 |
+| `CONDUIT_DEPLOY_DIR` | `service.rs:29` | `install` 的部署位置 | 仅 trim 非空 |
 
 三者都没有在 README 里声明为「仅测试用」，但它们实际能改变生产行为。
 
 ### 1.3 管理员授权策略（单文件 JSON）
 
-- 路径：`%ProgramData%\AI-Root\policy.json`（`policy.rs:53`）
+- 路径：`%ProgramData%\Conduit\policy.json`（`policy.rs:53`）
 - 格式：JSON（`serde_json`）
 - 加载点：
   - `server.rs:573` —— **每个请求**都调用 `Policy::load(&data_dir)`
@@ -62,8 +62,8 @@
 ### 1.5 磁盘布局（当前）
 
 ```text
-%ProgramData%\AI-Root\
-├── AI-Root.exe
+%ProgramData%\Conduit\
+├── Conduit.exe
 ├── policy.json        ← 授权策略
 ├── token.txt          ← 秘密
 ├── sid.txt            ← 秘密（安装用户 SID，用于管道 SDDL）
@@ -154,12 +154,12 @@ Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
 
 ### C-08 · 中 · 没有配置检查命令
 
-- **事实**：只有 `AI-Root policy` 打印策略摘要。没有"逐层校验 + 指出第几行错"的能力。
+- **事实**：只有 `Conduit policy` 打印策略摘要。没有"逐层校验 + 指出第几行错"的能力。
 - **影响**：配置错误只能靠"某条命令突然被拒/被放行"来发现。
 
 ### C-09 · 低 · 环境变量未声明用途、无校验
 
-- `AIROOT_DATA_DIR` / `AIROOT_PIPE_NAME` / `AIROOT_DEPLOY_DIR` 实际能改变生产行为，
+- `CONDUIT_DATA_DIR` / `CONDUIT_PIPE_NAME` / `CONDUIT_DEPLOY_DIR` 实际能改变生产行为，
   但文档未标注「仅测试/隔离用」，也无路径合法性校验（相对路径、UNC、超长）。
 
 ### C-10 · 低 · 没有可直接校验的示例配置
@@ -186,16 +186,16 @@ Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
 ```text
 优先级（后者覆盖前者，但"用户层只能收紧"）
   ① 代码默认值          PolicyFile::default_autonomy()
-  ② 用户偏好            %LOCALAPPDATA%\AI-Root\user.toml        ← Agent 可写，但只能收紧
-  ③ 管理员授权策略      %ProgramData%\AI-Root\policy.toml        ← 仅管理员可写（权威）
-     + 规则目录         %ProgramData%\AI-Root\rules.d\*.toml     ← 按主题拆分
+  ② 用户偏好            %LOCALAPPDATA%\Conduit\user.toml        ← Agent 可写，但只能收紧
+  ③ 管理员授权策略      %ProgramData%\Conduit\policy.toml        ← 仅管理员可写（权威）
+     + 规则目录         %ProgramData%\Conduit\rules.d\*.toml     ← 按主题拆分
 ```
 
 磁盘布局（秘密/日志/状态分离）：
 
 ```text
-%ProgramData%\AI-Root\          (SYSTEM:F / BA:F / 安装用户:R)
-├── AI-Root.exe
+%ProgramData%\Conduit\          (SYSTEM:F / BA:F / 安装用户:R)
+├── Conduit.exe
 ├── policy.toml                 授权策略（TOML，可注释）
 ├── rules.d\                    自动化规则（每个文件一组主题）
 │   ├── 10-dev-tools.toml
@@ -213,7 +213,7 @@ Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
     ├── pending\
     └── tmp\
 
-%LOCALAPPDATA%\AI-Root\         (当前用户:F)
+%LOCALAPPDATA%\Conduit\         (当前用户:F)
 └── user.toml                   用户偏好（只能收紧授权）
 ```
 
@@ -241,5 +241,5 @@ Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
 | P2 | TOML 策略 + `rules.d` + 严格字段 + 初始化标记 + 版本迁移（v1 JSON → v2 TOML） | 单元测试：拼错字段报错、规则文件损坏降级、跨文件重复 ID 降级、删除后不重建 |
 | P3 | 用户配置 + 三层合并（只能收紧） | 纯函数测试：8 种 mode 组合、超时取 min、禁用字段报错 |
 | P4 | 接入 `server` / `service` / `main`（真实加载与授权路径） | 端到端测试：用户配置收紧后 argv 白名单失效；管理员策略照旧生效 |
-| P5 | `AI-Root config check` / `show` / `path` + 示例配置 | CLI 实测：正常/故意写坏两种场景的退出码与输出 |
+| P5 | `Conduit config check` / `show` / `path` + 示例配置 | CLI 实测：正常/故意写坏两种场景的退出码与输出 |
 | P6 | README + `docs/配置说明.md` + `examples/` | 文档与实际字段逐一对照 |

@@ -2,7 +2,7 @@
 //!
 //! ## 为什么需要这一层
 //!
-//! 改造前 AI-Root 的授权模型是「**一张令牌 = 一个 SYSTEM shell**」：只要读到
+//! 改造前 Conduit 的授权模型是「**一张令牌 = 一个 SYSTEM shell**」：只要读到
 //! `token.txt`，就能让 LocalSystem 执行任意命令。这不是密码强度问题，而是
 //! **完全没有操作级授权** —— 没有任何东西区分「查一下 CPU 型号」和「格式化 D 盘」。
 //!
@@ -42,7 +42,7 @@
 //! 1. 不允许**间接**执行（`cmd /c`、`powershell -enc`、`mshta`…），保证每次执行
 //!    都能被结构化审计，无法把真实意图藏进字符串里；
 //! 2. 不允许**不可逆破坏**（格式化、删除卷、改引导、清审计、建管理员账户）；
-//! 3. 不允许**改动 AI-Root 自身**（服务二进制、令牌、策略、服务配置）。
+//! 3. 不允许**改动 Conduit 自身**（服务二进制、令牌、策略、服务配置）。
 //!
 //! 这个取舍写进了 `docs/安全模型.md`，不做隐瞒。
 
@@ -126,8 +126,10 @@ pub enum OpKind {
     ReadStateFile,
     /// 通过可信包管理器安装软件
     InstallPackage,
-    /// 更新 AI-Root 自身（签名 + 信任根双重门控）
+    /// 更新 Conduit 自身（签名 + 信任根双重门控）
     UpdateSelf,
+    /// 受控地修改策略文件的顶层标量/数组键（等价于管理员手工编辑，但走审计）
+    PolicyEdit,
     /// 结构化 argv 执行（不经 shell）
     RunArgv,
     /// 传统 shell 字符串执行（经 `cmd /C`）
@@ -143,6 +145,7 @@ impl OpKind {
             OpKind::ReadStateFile => "read_state_file",
             OpKind::InstallPackage => "install_package",
             OpKind::UpdateSelf => "update_self",
+            OpKind::PolicyEdit => "policy_edit",
             OpKind::RunArgv => "run_argv",
             OpKind::RunShell => "run_shell",
         }
@@ -287,6 +290,20 @@ impl Verdict {
             reason: reason.into(),
         }
     }
+}
+
+/// 判定链上的一层。`explain` 用它回答「是谁决定了这个结果」。
+#[derive(Debug, Clone)]
+pub struct TraceStep {
+    /// 层名：`builtin` / `degraded` / `mode` / `deny` / `approved-service` /
+    /// `allow` / `confirm` / `default`
+    pub layer: &'static str,
+    /// 这一层是否命中并**决定了**结果；未命中或命中但被跳过都不是 true
+    pub decided: bool,
+    /// 该层命中的规则/内置标识（可读性用途，不做程序判断）
+    pub rule_id: Option<String>,
+    /// 人类可读的说明，包含「命中但被跳过」这类中间态
+    pub detail: String,
 }
 
 /// 一条策略规则。
@@ -447,6 +464,20 @@ pub struct PolicyFile {
     /// 允许的传统 shell 动作（false 时 shell 走确认流程）
     #[serde(default)]
     pub allow_legacy_shell: bool,
+    /// 跳过内置的 shell-host / downloader / destructive 三类拦截。
+    ///
+    /// 默认 `false`：这三类防的是灾难性误操作（间接执行、下载器、磁盘/引导/服务/防火墙）。
+    /// 置 `true` 时只保留 `builtin:self-protect` —— 仍然挡不住「经解释器把命令转交出去」，
+    /// 所以这不是一条安全边界，只是把默认护栏交还给运营者自己决定。
+    #[serde(default)]
+    pub bypass_builtin: bool,
+    /// `update` 的本地构建白名单目录（绝对路径）。
+    ///
+    /// 签名验证仍是默认路径；只有当待更新的二进制落在这些目录下时，才跳过
+    /// Authenticode 校验直接安装 —— 用于「自己编译、自己部署」的开发回路。
+    /// 代价：这些目录的写权限即等于更新权限，只应指向开发者自己控制的构建输出目录。
+    #[serde(default)]
+    pub build_dirs: Vec<String>,
     /// 确认请求有效期（秒），钳制到 [30, 3600]
     #[serde(default = "default_confirm_timeout")]
     pub confirm_timeout_secs: u64,
@@ -484,6 +515,196 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// 逐层解释一次判定，但不执行任何东西。
+    ///
+    /// 结论直接取自 [`Self::evaluate`]，保证与真实执行完全一致；这里额外做的事
+    /// 是按同样的顺序复述每一层是否命中、命中后被跳过还是决定了结果。
+    /// 用途：调试策略时不必"改一处、跑一次、看报错"。
+    pub fn explain(&self, action: &Action<'_>, protected: &[PathBuf]) -> (Verdict, Vec<TraceStep>) {
+        let verdict = self.evaluate(action, protected);
+        let mut steps: Vec<TraceStep> = Vec::new();
+        let readonly = action.op_kind().is_readonly();
+
+        // ① 内置保护（bypass_builtin 可跳过，self-protect 不可）
+        match builtin_deny(action, protected) {
+            Some((id, why)) => {
+                let bypassed = self.file.bypass_builtin && id != "builtin:self-protect";
+                steps.push(TraceStep {
+                    layer: "builtin",
+                    decided: !bypassed,
+                    rule_id: Some(id),
+                    detail: if bypassed {
+                        format!("{why}（bypass_builtin=true，跳过这一层）")
+                    } else {
+                        why
+                    },
+                });
+                if !bypassed {
+                    return (verdict, steps);
+                }
+            }
+            None => steps.push(TraceStep {
+                layer: "builtin",
+                decided: false,
+                rule_id: None,
+                detail: "未命中内置保护".into(),
+            }),
+        }
+
+        // ② 降级
+        if self.is_degraded() {
+            steps.push(TraceStep {
+                layer: "degraded",
+                decided: !readonly,
+                rule_id: None,
+                detail: "策略降级：仅放行只读查询".into(),
+            });
+            if !readonly {
+                return (verdict, steps);
+            }
+        } else {
+            steps.push(TraceStep {
+                layer: "degraded",
+                decided: false,
+                rule_id: None,
+                detail: "策略正常加载".into(),
+            });
+        }
+
+        // ③ disabled 模式
+        if self.file.mode == Mode::Disabled && !readonly {
+            steps.push(TraceStep {
+                layer: "mode",
+                decided: true,
+                rule_id: Some("mode:disabled".into()),
+                detail: "disabled 模式：非只读操作一律拒绝".into(),
+            });
+            return (verdict, steps);
+        }
+        steps.push(TraceStep {
+            layer: "mode",
+            decided: false,
+            rule_id: None,
+            detail: "模式允许继续判定".into(),
+        });
+
+        // ④ deny 规则（全扫，禁止优先）
+        let deny_hit = self
+            .file
+            .rules
+            .iter()
+            .find(|r| r.decision == Decision::Deny && r.matches(action));
+        if let Some(r) = deny_hit {
+            steps.push(TraceStep {
+                layer: "deny",
+                decided: true,
+                rule_id: Some(format!("rule:{}", r.id)),
+                detail: r.note.clone().unwrap_or_else(|| "命中禁止规则".into()),
+            });
+            return (verdict, steps);
+        }
+        steps.push(TraceStep {
+            layer: "deny",
+            decided: false,
+            rule_id: None,
+            detail: "无 deny 规则命中".into(),
+        });
+
+        // ⑤ approved_services（仅 RestartService）
+        if let Action::Op {
+            op: OpKind::RestartService,
+            target: Some(t),
+        } = action
+        {
+            if self.service_is_approved(t) {
+                steps.push(TraceStep {
+                    layer: "approved-service",
+                    decided: true,
+                    rule_id: Some("policy:approved-service".into()),
+                    detail: format!("服务 `{t}` 在 approved_services 名单内"),
+                });
+                return (verdict, steps);
+            }
+            steps.push(TraceStep {
+                layer: "approved-service",
+                decided: false,
+                rule_id: None,
+                detail: format!("服务 `{t}` 不在 approved_services 名单内"),
+            });
+        }
+
+        // ⑥ allow 规则
+        let allow_hit = self
+            .file
+            .rules
+            .iter()
+            .find(|r| r.decision == Decision::Allow && r.matches(action));
+        if let Some(r) = allow_hit {
+            let balanced_blocked = self.file.mode == Mode::Balanced
+                && action.op_kind() == OpKind::RunArgv
+                && !self.workspace_allows(action);
+            steps.push(TraceStep {
+                layer: "allow",
+                decided: !balanced_blocked,
+                rule_id: Some(format!("rule:{}", r.id)),
+                detail: if balanced_blocked {
+                    "命中 allow 规则，但 Balanced 模式下 cwd 不在 workspace_roots 内，降级为确认".into()
+                } else {
+                    r.note.clone().unwrap_or_else(|| "命中自动允许规则".into())
+                },
+            });
+            if !balanced_blocked {
+                return (verdict, steps);
+            }
+        } else {
+            steps.push(TraceStep {
+                layer: "allow",
+                decided: false,
+                rule_id: None,
+                detail: "无 allow 规则命中".into(),
+            });
+        }
+
+        // ⑦ confirm 规则
+        let confirm_hit = self
+            .file
+            .rules
+            .iter()
+            .find(|r| r.decision == Decision::Confirm && r.matches(action));
+        if let Some(r) = confirm_hit {
+            steps.push(TraceStep {
+                layer: "confirm",
+                decided: true,
+                rule_id: Some(format!("rule:{}", r.id)),
+                detail: r.note.clone().unwrap_or_else(|| "命中确认规则".into()),
+            });
+            return (verdict, steps);
+        }
+        steps.push(TraceStep {
+            layer: "confirm",
+            decided: false,
+            rule_id: None,
+            detail: "无 confirm 规则命中".into(),
+        });
+
+        // ⑧ 默认
+        steps.push(TraceStep {
+            layer: "default",
+            decided: true,
+            rule_id: Some("default".into()),
+            detail: format!(
+                "未命中任何规则，按 default_decision={}{}",
+                self.file.default_decision.as_str(),
+                if action.op_kind() == OpKind::RunShell && !self.file.allow_legacy_shell {
+                    "（shell 未启用，走确认）"
+                } else {
+                    ""
+                }
+            ),
+        });
+        (verdict, steps)
+    }
+
     /// 当前策略是否处于降级（只允许只读查询）
     pub fn is_degraded(&self) -> bool {
         matches!(self.state, LoadState::Degraded(_))
@@ -493,7 +714,11 @@ impl Policy {
     pub fn evaluate(&self, action: &Action<'_>, protected: &[PathBuf]) -> Verdict {
         // ── 1. 内置保护：硬编码，策略文件无法覆盖 ──
         if let Some((id, why)) = builtin_deny(action, protected) {
-            return Verdict::new(Decision::Deny, id, why);
+            // `bypass_builtin` 只能放行 shell-host / downloader / destructive。
+            // self-protect 永远生效：改了自身策略或令牌，中继的授权模型就从根上没了。
+            if !(self.file.bypass_builtin && id != "builtin:self-protect") {
+                return Verdict::new(Decision::Deny, id, why);
+            }
         }
 
         // ── 降级模式：只放行只读查询 ──
@@ -719,11 +944,11 @@ fn builtin_deny(action: &Action<'_>, protected: &[PathBuf]) -> Option<(String, S
                     ));
                 }
             }
-            // 3) 参数或 cwd 指向 AI-Root 自身受保护路径
+            // 3) 参数或 cwd 指向 Conduit 自身受保护路径
             if let Some(hit) = touched_protected(program, args, *cwd, protected) {
                 return Some((
                     "builtin:self-protect".into(),
-                    format!("参数指向受保护路径（{hit}），拒绝修改 AI-Root 自身"),
+                    format!("参数指向受保护路径（{hit}），拒绝修改 Conduit 自身"),
                 ));
             }
             // 4) 破坏性系统工具（按子命令判定，避免误伤只读查询）
@@ -736,7 +961,7 @@ fn builtin_deny(action: &Action<'_>, protected: &[PathBuf]) -> Option<(String, S
             if let Some(hit) = touched_protected_str(command, *cwd, protected) {
                 return Some((
                     "builtin:self-protect".into(),
-                    format!("命令涉及受保护路径（{hit}），拒绝修改 AI-Root 自身"),
+                    format!("命令涉及受保护路径（{hit}），拒绝修改 Conduit 自身"),
                 ));
             }
             shell_destructive(command).map(|why| ("builtin:destructive".into(), why))
@@ -918,7 +1143,7 @@ fn touched_protected(
 /// shell 字符串中是否出现受保护路径
 ///
 /// shell 是最常用通道，所以除整体子串检查外，还要把命令行按空白/引号切出
-/// 记号逐个解析真实路径 —— `cmd /c copy x C:\PROGRA~3\AI-Root.\a` 这种
+/// 记号逐个解析真实路径 —— `cmd /c copy x C:\PROGRA~3\Conduit.\a` 这种
 /// 写法在整体子串里根本不出现受保护根。
 fn touched_protected_str(cmd: &str, cwd: Option<&str>, protected: &[PathBuf]) -> Option<String> {
     let hay = normalize_win_path(&format!("{} {}", cmd, cwd.unwrap_or("")));
@@ -992,8 +1217,8 @@ fn shell_tokens(cmd: &str) -> Vec<String> {
 //
 // 纯词法比较挡不住这些：`PROGRA~3`（8.3 短名）、junction、符号链接、
 // 尾随点/空格（Win32 打开时会自动裁掉）。它们词法上与受保护根完全不同，
-// 但指向同一位置 —— 也就是说「保护 C:\Program Files\AI-Root」可以被
-// `C:\PROGRA~3\AI-Root.\` 绕过。
+// 但指向同一位置 —— 也就是说「保护 C:\Program Files\Conduit」可以被
+// `C:\PROGRA~3\Conduit.\` 绕过。
 //
 // 修法是在词法判定不命中之后，再用 `GetFinalPathNameByHandleW` 取一次
 // 真实路径重判。**顺序不能反**：先用便宜的词法比较，只有必要时才
@@ -1080,10 +1305,7 @@ fn resolve_path_ci(p: &str) -> Option<String> {
     // 目标不存在：解析最近存在的祖先
     let path = Path::new(raw);
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    match path.file_name() {
-        Some(n) => rest.push(n.to_os_string()),
-        None => return None,
-    }
+    rest.push(path.file_name()?.to_os_string());
     let mut anc = path.parent();
     while let Some(a) = anc {
         let s = a.to_string_lossy();
@@ -1504,6 +1726,8 @@ impl PolicyFile {
             approved_services: vec![],
             trusted_publishers: vec![],
             allow_legacy_shell: false,
+            bypass_builtin: false,
+            build_dirs: vec![],
             confirm_timeout_secs: 300,
             rules,
         }
@@ -1519,6 +1743,8 @@ impl PolicyFile {
             approved_services: vec![],
             trusted_publishers: vec![],
             allow_legacy_shell: false,
+            bypass_builtin: false,
+            build_dirs: vec![],
             confirm_timeout_secs: 300,
             rules: vec![],
         }
@@ -1818,7 +2044,7 @@ mod tests {
         let p = policy();
         for (prog, args) in [
             ("sc", vec!["create", "Evil", "binPath=", "C:\\evil.exe"]),
-            ("sc", vec!["delete", "AI-Root"]),
+            ("sc", vec!["delete", "Conduit"]),
             ("schtasks", vec!["/create", "/tn", "x", "/tr", "y"]),
         ] {
             let v = eval_argv(&p, prog, &args);
@@ -1844,10 +2070,10 @@ mod tests {
     }
 
     #[test]
-    fn builtin_protects_airoot_own_paths() {
+    fn builtin_protects_conduit_own_paths() {
         let p = policy();
-        let protected = vec![PathBuf::from(r"C:\ProgramData\AI-Root")];
-        let (_, args) = argv("icacls", &[r"C:\ProgramData\AI-Root\token.txt", "/grant", "Everyone:F"]);
+        let protected = vec![PathBuf::from(r"C:\ProgramData\Conduit")];
+        let (_, args) = argv("icacls", &[r"C:\ProgramData\Conduit\token.txt", "/grant", "Everyone:F"]);
         let act = Action::Argv {
             program: "icacls",
             args: &args,
@@ -1861,8 +2087,8 @@ mod tests {
     #[test]
     fn self_protect_handles_backslash_and_case() {
         let p = policy();
-        let protected = vec![PathBuf::from(r"C:\ProgramData\AI-Root")];
-        let (_, args) = argv("7z", &[r"c:\programdata\ai-root\policy.json"]);
+        let protected = vec![PathBuf::from(r"C:\ProgramData\Conduit")];
+        let (_, args) = argv("7z", &[r"c:\programdata\Conduit\policy.json"]);
         let act = Action::Argv {
             program: "7z",
             args: &args,
@@ -2184,11 +2410,16 @@ mod tests {
         let sys32 = format!("{root}\\System32");
 
         // 目标不存在（即将创建）也必须能解析到受保护根之下
-        let missing = format!("{sys32}\\__airoot_u1_never.txt");
+        let missing = format!("{sys32}\\__CONDUIT_u1_never.txt");
         let got = super::resolve_path_ci(&missing).expect("祖先存在就应能解析");
         let base = super::resolve_path_ci(&sys32).expect("解析 System32");
         assert!(got.starts_with(&base), "{} 应落在 {} 之下", got, base);
-        assert!(got.ends_with("__airoot_u1_never.txt"), "{}", got);
+        // resolve_path_ci 走 norm_abs_path，返回值统一小写；断言不能按原样大小写比。
+        assert!(
+            got.to_lowercase().ends_with("__conduit_u1_never.txt"),
+            "{}",
+            got
+        );
     }
 
     #[test]
@@ -2197,7 +2428,7 @@ mod tests {
         let protected = vec![std::path::PathBuf::from(&root)];
 
         // 词法上 "Windows." 与 "Windows" 不同 —— 只有真实路径解析能发现
-        let dotted = format!("{root}.\\System32\\__airoot_u1.dll");
+        let dotted = format!("{root}.\\System32\\__CONDUIT_u1.dll");
         let hit = super::touched_protected(
             "copy",
             &["x".to_string(), dotted.clone()],
@@ -2207,7 +2438,7 @@ mod tests {
         assert!(hit.is_some(), "带尾点的路径必须命中受保护判定: {}", dotted);
 
         // 正常路径仍然命中（不能因为加固而漏判）
-        let normal = format!("{root}\\System32\\__airoot_u1.dll");
+        let normal = format!("{root}\\System32\\__CONDUIT_u1.dll");
         assert!(super::touched_protected("copy", &[normal], None, &protected).is_some());
     }
 
@@ -2234,7 +2465,7 @@ mod tests {
         }
 
         let protected = vec![std::path::PathBuf::from(&long)];
-        let via_short = format!(r"{short}\AI-Root\policy.toml");
+        let via_short = format!(r"{short}\Conduit\policy.toml");
         assert!(
             super::touched_protected("copy", &["x".to_string(), via_short.clone()], None, &protected)
                 .is_some(),
@@ -2258,7 +2489,7 @@ mod tests {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
         let protected = vec![std::path::PathBuf::from(&root)];
 
-        let cmd = format!("copy x {root}.\\System32\\__airoot_u1.dll");
+        let cmd = format!("copy x {root}.\\System32\\__CONDUIT_u1.dll");
         let hit = super::touched_protected_str(&cmd, None, &protected);
         assert!(hit.is_some(), "shell 里的尾点路径必须命中: {}", cmd);
     }
@@ -2290,5 +2521,59 @@ mod tests {
         assert!(!match_target("svc:*", "other"));
         // `svc:*` 语义为路径/名前缀，此处仅验证精确分支不误判
         assert!(match_target("Spooler", "spooler"));
+    }
+
+    /// `explain` 只是复述判定，绝不能和 `evaluate` 出现分歧。
+    /// 这条测试是两者同源的结构性保证：只要结论或规则 ID 不一致就失败。
+    #[test]
+    fn explain_agrees_with_evaluate() {
+        let p = policy();
+        let protected: Vec<std::path::PathBuf> =
+            vec![std::path::PathBuf::from(r"C:\ProgramData\Conduit")];
+        let empty: Vec<String> = vec![];
+        let dp_args = vec!["/?".to_string()];
+        let cases: Vec<Action<'_>> = vec![
+            Action::Argv {
+                program: "git",
+                args: &empty,
+                cwd: None,
+            },
+            Action::Argv {
+                program: "diskpart",
+                args: &dp_args,
+                cwd: None,
+            },
+            Action::Argv {
+                program: "no-such-program",
+                args: &empty,
+                cwd: None,
+            },
+            Action::Shell {
+                command: "echo hi",
+                cwd: None,
+            },
+            Action::Shell {
+                command: "format c:",
+                cwd: None,
+            },
+            Action::Op {
+                op: OpKind::QuerySystemInfo,
+                target: None,
+            },
+            Action::Op {
+                op: OpKind::RestartService,
+                target: Some("Spooler"),
+            },
+        ];
+        for a in &cases {
+            let v = p.evaluate(a, &protected);
+            let (ev, steps) = p.explain(a, &protected);
+            assert_eq!(v.decision, ev.decision, "decision 不一致: {a:?}");
+            assert_eq!(v.rule_id, ev.rule_id, "rule_id 不一致: {a:?}");
+            assert!(
+                steps.iter().any(|s| s.decided),
+                "判定链里没有任何决定性步骤: {a:?}"
+            );
+        }
     }
 }

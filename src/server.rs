@@ -639,7 +639,7 @@ fn handle_client(mut file: File) {
                         let msg = format!(
                             "需要人工确认：\n  请求 ID : {}\n  操作    : {op_str}\n  参数    : {params}\n  \
                              风险    : {}\n  有效期  : {ttl}s（过期作废）\n\n\
-                             管理员批准：AI-Root approve {}\n管理员拒绝：AI-Root deny {}\n\
+                             管理员批准：Conduit approve {}\n管理员拒绝：Conduit deny {}\n\
                              批准后重新执行同一条命令即可（参数必须完全一致）。",
                             pending.id, pending.risk, pending.id, pending.id
                         );
@@ -675,14 +675,87 @@ fn handle_client(mut file: File) {
         policy::Decision::Allow => {}
     }
 
+    // ── 后台模式：立即返回作业 ID，输出落盘，不占用本次连接 ──
+    if req.background {
+        let job = match &action {
+            policy::Action::Argv { program, args, cwd } => {
+                exec::spawn_background(program, args, *cwd)
+            }
+            policy::Action::Shell { command, cwd } => exec::spawn_background_shell(command, *cwd),
+            policy::Action::Op { .. } => Err("后台模式仅支持 exec / run".to_string()),
+        };
+        let t0 = std::time::Instant::now();
+        let resp = match job {
+            Ok(id) => {
+                common::log_event(serde_json::json!({
+                    "ts": common::now_str(),
+                    "type": "job_started",
+                    "run_id": run_id.clone(),
+                    "caller": caller.clone(),
+                    "job_id": id,
+                    "params": params.clone(),
+                }));
+                Response {
+                    ok: true,
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    error: None,
+                    truncated: false,
+                    run_id: Some(run_id.clone()),
+                    duration_ms: Some(0),
+                    caller: Some(caller.clone()),
+                    timed_out: false,
+                    protocol_version: Some(protocol::PROTOCOL_VERSION),
+                    decision: Some(verdict.decision.as_str().to_string()),
+                    rule_id: Some(verdict.rule_id.clone()),
+                    reason: Some(verdict.reason.clone()),
+                    confirmation_id: None,
+                    job_id: Some(id),
+                }
+            }
+            Err(e) => Response {
+                ok: false,
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: Some(e),
+                truncated: false,
+                run_id: Some(run_id.clone()),
+                duration_ms: Some(t0.elapsed().as_millis() as u64),
+                caller: Some(caller.clone()),
+                timed_out: false,
+                protocol_version: Some(protocol::PROTOCOL_VERSION),
+                decision: Some("deny".to_string()),
+                rule_id: Some("job:start-failed".to_string()),
+                reason: Some("后台作业启动失败".to_string()),
+                confirmation_id: None,
+                job_id: None,
+            },
+        };
+        if let Ok(bytes) = serde_json::to_vec(&resp) {
+            let _ = protocol::write_frame(&mut file, &bytes);
+        }
+        return;
+    }
+
     // ── 执行 ──
     let start = std::time::Instant::now();
     let r = match &action {
         policy::Action::Argv { program, args, cwd } => {
-            exec::run_argv(program, args, *cwd, timeout_ms)
+            if req.as_user {
+                exec::run_as_user(caller_pid, program, args, *cwd, timeout_ms)
+            } else {
+                exec::run_argv(program, args, *cwd, timeout_ms)
+            }
         }
         policy::Action::Shell { command, cwd } => {
-            exec::run_command(command, *cwd, timeout_ms)
+            if req.as_user {
+                let argv = vec!["/C".to_string(), command.to_string()];
+                exec::run_as_user(caller_pid, "cmd", &argv, *cwd, timeout_ms)
+            } else {
+                exec::run_command(command, *cwd, timeout_ms)
+            }
         }
         policy::Action::Op { op, target } => run_structured_op(*op, *target, timeout_ms),
     };
@@ -718,6 +791,7 @@ fn handle_client(mut file: File) {
             rule_id: Some("connection-timeout".to_string()),
             reason: Some("连接生命周期预算耗尽".to_string()),
             confirmation_id: None,
+            job_id: None,
         };
         if let Ok(bytes) = serde_json::to_vec(&resp) {
             let _ = protocol::write_frame(&mut file, &bytes);
@@ -727,7 +801,7 @@ fn handle_client(mut file: File) {
 
     // GUI 实时信息流：先截取输出预览（必须在下方所有权移动 r.stdout 之前完成）
     // 出参同样要脱敏：`env` / `net user` / `git config --list` 这类输出本身就带凭据，
-    // 未脱敏的预览会长期留在 logs\events.jsonl 并被 `AI-Root tail` 展示。
+    // 未脱敏的预览会长期留在 logs\events.jsonl 并被 `Conduit tail` 展示。
     let out_preview: String = common::redact(&r.stdout).chars().take(200).collect();
 
     let resp = Response {
@@ -765,6 +839,7 @@ fn handle_client(mut file: File) {
             verdict.reason.clone()
         }),
         confirmation_id: None,
+        job_id: None,
     };
 
     common::log_event(serde_json::json!({
@@ -816,11 +891,11 @@ fn handle_client(mut file: File) {
     }));
 }
 
-/// 策略判定的受保护路径：AI-Root 自身的数据目录（含 exe / token / policy / sid / 日志）。
+/// 策略判定的受保护路径：Conduit 自身的数据目录（含 exe / token / policy / sid / 日志）。
 ///
 /// 任何参数指向这里的请求都会被内置保护直接拒绝 —— 这一条**不可由策略文件覆盖**，
 /// 否则「改策略 → 放开自改 → 改 exe」就成了环。
-fn protected_paths() -> Vec<std::path::PathBuf> {
+pub(crate) fn protected_paths() -> Vec<std::path::PathBuf> {
     vec![common::data_dir()]
 }
 
@@ -849,6 +924,7 @@ fn op_from_str(s: &str) -> policy::OpKind {
         "read_state_file" => policy::OpKind::ReadStateFile,
         "install_package" => policy::OpKind::InstallPackage,
         "update_self" => policy::OpKind::UpdateSelf,
+        "policy_edit" => policy::OpKind::PolicyEdit,
         "run_argv" => policy::OpKind::RunArgv,
         _ => policy::OpKind::RunShell,
     }
@@ -986,14 +1062,28 @@ fn run_structured_op(
 
         // 安装软件：由 run_argv + winget/choco/scoop 白名单承担，此 op 仅作提示
         OpKind::InstallPackage => op_err(
-            "install_package 请改用结构化 argv（例：AI-Root exec winget install <包名>），\
+            "install_package 请改用结构化 argv（例：Conduit exec winget install <包名>），\
              以便策略按程序与参数精确授权"
                 .into(),
         ),
 
+        // 受控策略编辑：只碰顶层标量/数组键，写回后校验，失败自动还原
+        OpKind::PolicyEdit => {
+            let Some(t) = target else {
+                return op_err("policy_edit 需要 target（形如 key=value）".into());
+            };
+            let Some((k, v)) = t.split_once('=') else {
+                return op_err("policy_edit 的 target 必须是 key=value".into());
+            };
+            match crate::config::set_key(&crate::config::Paths::resolve(), k.trim(), v.trim()) {
+                Ok(msg) => op_ok(msg),
+                Err(e) => op_err(e),
+            }
+        }
+
         // 更新自身：必须走 CLI 的签名门控流程，管道里永远不做
         OpKind::UpdateSelf => op_err(
-            "update_self 不能经管道执行；请在本地运行 AI-Root update <已签名exe>（需签名与信任根）"
+            "update_self 不能经管道执行；请在本地运行 Conduit update <已签名exe>（需签名与信任根）"
                 .into(),
         ),
 
@@ -1084,30 +1174,30 @@ fn restart_service(name: &str) -> exec::ExecResult {
 ///
 /// 与 `service_run` 的唯一差别：前台模式是**以调用者身份**运行的开发入口（不注册服务、
 /// 不是 SYSTEM），因此允许它首次创建 enabled.flag，否则在未 install 的机器上
-/// `AI-Root server` 会连一条请求都不受理。真正的服务进程不重建该标志 ——
+/// `Conduit server` 会连一条请求都不受理。真正的服务进程不重建该标志 ——
 /// 那是运维停用（删 flag）后唯一可靠的生效方式。
 pub fn run_pipe_server_forever() {
     /* 先加固目录 ACL / 建启用标志，再读令牌 —— 顺序与 run_pipe_server 一致：
      * ensure_token 会复验目录 DACL，ACL 还没固化时先读会让复验失败。 */
     if let Err(e) = common::set_enabled(true) {
         // 前台模式：启用标志/ACL 失败也必须显式告警（原先静默吞错）
-        eprintln!("[AI-Root] 警告：启用标志或目录 ACL 设置失败: {e}");
+        eprintln!("[Conduit] 警告：启用标志或目录 ACL 设置失败: {e}");
     }
     match common::read_or_create_token() {
         Ok(tok) => common::cache_token(tok),
         Err(e) => {
-            eprintln!("[AI-Root][FATAL] 令牌初始化失败，拒绝启动：{e}");
+            eprintln!("[Conduit][FATAL] 令牌初始化失败，拒绝启动：{e}");
             std::process::exit(1);
         }
     }
-    println!("[AI-Root] 前台管道服务已启动: {}", common::pipe_name());
+    println!("[Conduit] 前台管道服务已启动: {}", common::pipe_name());
     loop {
         match accept_one() {
             Ok(file) => {
                 thread::spawn(|| handle_client(file));
             }
             Err(e) => {
-                eprintln!("[AI-Root] accept 错误: {e}");
+                eprintln!("[Conduit] accept 错误: {e}");
                 thread::sleep(Duration::from_millis(300));
             }
         }
@@ -1213,7 +1303,7 @@ pub fn run_pipe_server(stop_event: winapi_raw::HANDLE) -> Result<(), String> {
         let handle = match create_pipe() {
             Ok(h) => h,
             Err(e) => {
-                eprintln!("[AI-Root] create_pipe 错误: {e}");
+                eprintln!("[Conduit] create_pipe 错误: {e}");
                 thread::sleep(Duration::from_millis(300));
                 continue;
             }
@@ -1489,18 +1579,18 @@ mod tests {
     // 是最容易在重构中静默损坏的部分。
     //
     // ⚠ 测试环境隔离（三个必须处理的全局状态）：
-    //   1. `common::data_dir()` → 用 `AIROOT_DATA_DIR` 指向临时目录，
+    //   1. `common::data_dir()` → 用 `CONDUIT_DATA_DIR` 指向临时目录，
     //      `cached_token()` / `is_enabled()` 才会读到测试令牌与 flag；
     //   2. `AUTH_THROTTLE` / `SID_FAILS` / `ACTIVE_CONNS` 是**进程级 static**，
     //      cargo 默认多线程跑测试 → 必须用一把全局测试锁把本组用例**串行化**，
     //      否则一个用例的失败计数会污染另一个用例的鉴权结果；
     //   3. `LOGGER`（OnceLock）首次写日志时按当时的 `data_dir()` 绑定句柄，
-    //      一旦绑定就不再改 → 本组共享同一个 `AIROOT_DATA_DIR`，日志落同一处。
+    //      一旦绑定就不再改 → 本组共享同一个 `CONDUIT_DATA_DIR`，日志落同一处。
     static E2E_LOCK: Mutex<()> = Mutex::new(());
 
     /// 端到端测试专用数据目录（进程内唯一；本组共享，保证 LOGGER 绑定一致）。
     fn e2e_data_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("airoot-e2e-{}", std::process::id()))
+        std::env::temp_dir().join(format!("CONDUIT-e2e-{}", std::process::id()))
     }
 
     /// 建立一条「服务端 File ←→ 客户端 File」的真实命名管道对，两端在**同一进程内**连接。
@@ -1509,7 +1599,7 @@ mod tests {
     /// PID，本进程即是"客户端"，故能取到真实 PID（非 0），从而走到真实身份解析分支。
     fn e2e_pipe_pair(tag: &str) -> (File, File) {
         use std::sync::mpsc;
-        let name = format!(r"\\.\pipe\airoot-e2e-{}-{}", std::process::id(), tag);
+        let name = format!(r"\\.\pipe\CONDUIT-e2e-{}-{}", std::process::id(), tag);
         let wide = common::to_wide(&name);
         let (tx, rx) = mpsc::channel::<bool>();
 
@@ -1571,11 +1661,11 @@ mod tests {
         let dir = e2e_data_dir();
         std::fs::create_dir_all(dir.join(config::SECRETS_DIR)).expect("创建 secrets 失败");
         std::fs::create_dir_all(dir.join(config::STATE_DIR)).expect("创建 state 失败");
-        std::env::set_var("AIROOT_DATA_DIR", &dir);
-        // 用户配置也隔离，避免读到开发机上的真实 %LOCALAPPDATA%\AI-Root\user.toml
-        let user_dir = std::env::temp_dir().join(format!("airoot-e2e-user-{}", std::process::id()));
+        std::env::set_var("CONDUIT_DATA_DIR", &dir);
+        // 用户配置也隔离，避免读到开发机上的真实 %LOCALAPPDATA%\Conduit\user.toml
+        let user_dir = std::env::temp_dir().join(format!("CONDUIT-e2e-user-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&user_dir);
-        std::env::set_var("AIROOT_USER_DIR", &user_dir);
+        std::env::set_var("CONDUIT_USER_DIR", &user_dir);
 
         let token = "0123456789abcdef".repeat(4);
         std::fs::write(dir.join(config::SECRETS_DIR).join("token.txt"), &token)
@@ -1645,7 +1735,7 @@ mod tests {
         let _g = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let token = e2e_setup();
 
-        let mark = format!("AIROOT_E2E_OK_{}", std::process::id());
+        let mark = format!("CONDUIT_E2E_OK_{}", std::process::id());
         let req = serde_json::json!({
             "token": token,
             "command": format!("echo {}", mark),
@@ -1671,7 +1761,7 @@ mod tests {
         let _g = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         e2e_setup();
 
-        let mark = format!("AIROOT_E2E_LEAK_{}", std::process::id());
+        let mark = format!("CONDUIT_E2E_LEAK_{}", std::process::id());
         let req = serde_json::json!({
             "token": "deadbeefdeadbeef".repeat(4), // 长度合法、字形接近，但不是真实令牌
             "command": format!("echo {}", mark),
@@ -1815,7 +1905,7 @@ mod tests {
         // 换成「不放行 shell」的策略
         write_test_policy(&e2e_data_dir(), false);
 
-        let mark = format!("AIROOT_CONFIRM_LEAK_{}", std::process::id());
+        let mark = format!("CONDUIT_CONFIRM_LEAK_{}", std::process::id());
         let req = serde_json::json!({
             "token": token,
             "command": format!("echo {mark}"),
@@ -1905,7 +1995,7 @@ mod tests {
         let token = e2e_setup();
         write_test_policy(&e2e_data_dir(), false);
 
-        let mark = format!("AIROOT_APPROVED_{}", std::process::id());
+        let mark = format!("CONDUIT_APPROVED_{}", std::process::id());
         let req = serde_json::json!({
             "token": token,
             "command": format!("echo {mark}"),
@@ -2018,7 +2108,7 @@ mod tests {
         let _g = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let token = e2e_setup();
         let user_dir =
-            std::env::temp_dir().join(format!("airoot-e2e-user-{}", std::process::id()));
+            std::env::temp_dir().join(format!("CONDUIT-e2e-user-{}", std::process::id()));
         let user_cfg = user_dir.join(config::USER_CONFIG_FILE);
         std::fs::write(&user_cfg, "version = 2\nmode = \"disabled\"\n").expect("写用户配置");
         config::invalidate_cache();
@@ -2055,7 +2145,7 @@ mod tests {
         let _g = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let token = e2e_setup();
         let user_dir =
-            std::env::temp_dir().join(format!("airoot-e2e-user-{}", std::process::id()));
+            std::env::temp_dir().join(format!("CONDUIT-e2e-user-{}", std::process::id()));
         let user_cfg = user_dir.join(config::USER_CONFIG_FILE);
         std::fs::write(
             &user_cfg,

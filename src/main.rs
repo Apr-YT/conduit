@@ -1,4 +1,4 @@
-//! AI-Root —— 入口与子命令分发
+//! Conduit —— 入口与子命令分发
 //!
 //! 子命令：
 //!   install    注册为 LocalSystem 自启服务（需管理员）
@@ -66,7 +66,7 @@ const C_RED: &str = "31"; // 失败 / 错误
 const C_YELLOW: &str = "33"; // 警告 / 待定
 const C_BLUE: &str = "34"; // 服务事件
 
-/// `AI-Root tail` 启动回放历史时最多显示的最近行数（避免打开即刷屏）
+/// `Conduit tail` 启动回放历史时最多显示的最近行数（避免打开即刷屏）
 const TAIL_INITIAL_MAX: usize = 200;
 
 fn main() {
@@ -76,14 +76,14 @@ fn main() {
         // 管道/重定向场景 stdin 为 EOF，read 立即返回，不阻塞 AI 调用。
         let on = color_enabled();
         println!();
-        println!("{}", c(C_BOLD, "AI-Root 终端版", on));
+        println!("{}", c(C_BOLD, "Conduit 终端版", on));
         println!(
             "以 SYSTEM 执行命令请用 {}；",
-            c(C_CYAN, "AI-Root run <命令>", on)
+            c(C_CYAN, "Conduit run <命令>", on)
         );
         println!(
             "实时查看 AI 操作可用 {}。命令行完整用法见下方帮助。",
-            c(C_CYAN, "AI-Root tail", on)
+            c(C_CYAN, "Conduit tail", on)
         );
         println!();
         print_help(on);
@@ -126,14 +126,27 @@ fn main() {
         "start" => service::start_svc().map_err(|e| e.to_string()),
         "stop" => service::stop_svc().map_err(|e| e.to_string()),
         "update" => {
-            // 自主更新服务二进制（需 install 时已对当前用户授权 STOP/START）：
-            // 停止服务 -> 覆盖 exe -> 启动服务。AI 一条命令完成，无需管理员。
+            // 自主更新服务二进制：
+            // 停服务用 install 时授权的 STOP/START（普通用户即可），但**替换部署目录里的
+            // 文件需要写权限** —— 普通用户对 %ProgramData%\Conduit 只有读。所以这里在
+            // 非提权时用 UAC 重新拉起自己，提权后再走真正的替换流程。
             if args.len() < 3 {
-                eprintln!("用法: AI-Root update <新exe路径>");
+                eprintln!("用法: Conduit update <新exe路径>");
                 exit(1);
             }
-            service::update_self(std::path::Path::new(&args[2])).map_err(|e| e.to_string())
+            if !is_elevated() {
+                match relaunch_self_elevated(&["update", &args[2]]) {
+                    Ok(()) => {
+                        println!("[ok] 已在提权进程中完成更新");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                service::update_self(std::path::Path::new(&args[2])).map_err(|e| e.to_string())
+            }
         }
+        "doctor" => doctor(),
         "status" => {
             // 概览：服务状态 + 启用标志 + 管道名 + 令牌就绪情况，一行一属性，带语义色。
             let enabled = common::is_enabled();
@@ -169,7 +182,7 @@ fn main() {
                         if token_ok {
                             c(C_GREEN, "已就绪", on)
                         } else {
-                            c(C_RED, "缺失 (需 AI-Root install)", on)
+                            c(C_RED, "缺失 (需 Conduit install)", on)
                         }
                     );
                 }
@@ -187,8 +200,27 @@ fn main() {
             server::run_pipe_server_forever();
             Ok(())
         }
+        "__as-user-run" => {
+            // 内部助手：由服务端以调用方身份拉起。
+            // 参数：args[2]=输出文件 args[3]=cwd（`-` 表示不指定）args[4]=程序 args[5..]=参数
+            let out = args.get(2).cloned().unwrap_or_default();
+            let cwd = args.get(3).cloned().unwrap_or_else(|| "-".to_string());
+            let program = match args.get(4) {
+                Some(p) => p.clone(),
+                None => {
+                    eprintln!("[__as-user-run] 缺少程序名");
+                    exit(2);
+                }
+            };
+            let forwarded: Vec<String> = args.iter().skip(5).cloned().collect();
+            let cwd_opt = if cwd == "-" { None } else { Some(cwd.as_str()) };
+            let r = exec::run_argv(&program, &forwarded, cwd_opt, 600_000);
+            let text = format!("{}{}", r.stdout, r.stderr);
+            let _ = std::fs::write(&out, text.as_bytes());
+            exit(r.exit_code);
+        }
         "--version" | "-V" | "version" => {
-            println!("AI-Root {}", env!("CARGO_PKG_VERSION"));
+            println!("Conduit {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "run" => match parse_and_run(&args[2..]) {
@@ -199,6 +231,9 @@ fn main() {
             Ok(code) => exit(code),
             Err(e) => Err(e),
         },
+        "explain" => explain_command(&args[2..]),
+        "log" => log_command(&args[2..]),
+        "job" => job_command(&args[2..]),
         "op" => match parse_op(&args[2..]) {
             Ok(code) => exit(code),
             Err(e) => Err(e),
@@ -219,7 +254,8 @@ fn main() {
             }
             Some("init") => config_init(),
             Some("migrate") => config_migrate(),
-            _ => Err("用法: AI-Root config <check|show|path|init|migrate>".into()),
+            Some("set") => config_set(&args[3..]),
+            _ => Err("用法: Conduit config <check|show|path|init|migrate|set>".into()),
         },
         "signature" | "sig" => show_signature(args.get(2).map(|s| s.as_str())),
         "trust-publisher" => do_trust_publisher(args.get(2).map(|s| s.as_str())),
@@ -251,6 +287,10 @@ struct CallSpec {
     target: Option<String>,
     cwd: Option<String>,
     timeout_ms: u64,
+    /// 后台执行：立即拿 job id，不等待命令结束
+    background: bool,
+    /// 以调用方用户身份执行（而不是 SYSTEM）
+    as_user: bool,
 }
 
 /// 统一的请求发送与结果打印。返回进程退出码。
@@ -267,10 +307,10 @@ fn client_call(spec: CallSpec, json_mode: bool) -> i32 {
                 println!(
                     "{}",
                     serde_json::json!({"ok": false, "exit_code": -1, "stdout": "", "stderr": "",
-                        "error": "未找到令牌，请先以管理员运行: AI-Root install"})
+                        "error": "未找到令牌，请先以管理员运行: Conduit install"})
                 );
             } else {
-                eprintln!("[错误] 未找到令牌，请先以管理员运行: AI-Root install");
+                eprintln!("[错误] 未找到令牌，请先以管理员运行: Conduit install");
             }
             return 1;
         }
@@ -301,6 +341,8 @@ fn client_call(spec: CallSpec, json_mode: bool) -> i32 {
         target: spec.target,
         cwd: spec.cwd,
         timeout_ms: Some(spec.timeout_ms),
+        background: spec.background,
+        as_user: spec.as_user,
     };
     let bytes = match serde_json::to_vec(&req) {
         Ok(b) => b,
@@ -381,6 +423,16 @@ fn client_call(spec: CallSpec, json_mode: bool) -> i32 {
         return 3;
     }
 
+    if let Some(jid) = &resp.job_id {
+        println!("{} {jid}", c(C_BOLD, "[job]", on));
+        println!(
+            "  {} {}",
+            c(C_DIM, "查询输出:", on),
+            c(C_DIM, &format!("Conduit job {jid}"), on)
+        );
+        return 0;
+    }
+
     if !resp.stdout.is_empty() {
         println!("{}", resp.stdout);
     }
@@ -416,7 +468,7 @@ fn client_call(spec: CallSpec, json_mode: bool) -> i32 {
     resp.exit_code
 }
 
-/// `AI-Root exec [--cwd D] [--timeout MS] [--json] [--] <程序> [参数...]`
+/// `Conduit exec [--cwd D] [--timeout MS] [--json] [--] <程序> [参数...]`
 ///
 /// 结构化执行：程序与参数以数组传给 CreateProcess，**不经 cmd.exe**。
 /// 策略可以按「程序 + 参数前缀 + 目录」精确授权，因此这是高自主性模式的主路径。
@@ -424,6 +476,9 @@ fn parse_exec(args: &[String]) -> Result<i32, String> {
     let mut cwd: Option<String> = None;
     let mut timeout_ms = default_timeout_ms();
     let mut json_mode = false;
+    let mut background = false;
+    let mut as_user = false;
+    let mut capture = false;
     let mut rest: Vec<String> = Vec::new();
     let mut after_dd = false;
 
@@ -453,13 +508,20 @@ fn parse_exec(args: &[String]) -> Result<i32, String> {
                     .map_err(|_| format!("--timeout 参数无效: {}", args[i]))?;
             }
             "--json" => json_mode = true,
+            "--background" => background = true,
+            "--as-user" => as_user = true,
+            "--capture" => capture = true,
             other => rest.push(other.to_string()),
         }
         i += 1;
     }
 
     if rest.is_empty() {
-        return Err("用法: AI-Root exec [--json] [--cwd D] [--timeout MS] -- <程序> [参数...]".into());
+        return Err("用法: Conduit exec [--json] [--cwd D] [--timeout MS] -- <程序> [参数...]".into());
+    }
+
+    if as_user {
+        return Ok(run_as_user_local(&rest, cwd.as_deref(), capture));
     }
 
     Ok(client_call(
@@ -470,14 +532,239 @@ fn parse_exec(args: &[String]) -> Result<i32, String> {
             target: None,
             cwd,
             timeout_ms,
+            background,
+            as_user,
         },
         json_mode,
     ))
 }
 
-/// `AI-Root op <操作名> [--target X] [--json] [--timeout MS]`
+/// `exec --as-user`：以当前用户身份在**本地**执行。
+///
+/// 不走中继。中继是 SYSTEM，要"降"到用户身份得复制 token + `CreateProcessAsUser`，
+/// 那条链在 token 授权不足时会以 ACCESS_DENIED 失败，而失败条件取决于发起请求的
+/// 进程 —— 实测表现为时好时坏，且错误码只有 5，没有更细的线索。
+/// 客户端本来就是这个身份，本地直接跑既准确又稳定。
+///
+/// 代价是这次执行不经过服务端审计，所以执行前仍走一遍同样的策略判定：
+/// 拒绝就停，需要确认也停（本地没有确认通道），只有 allow 才执行。
+fn run_as_user_local(argv: &[String], cwd: Option<&str>, capture: bool) -> i32 {
+    let on = color_enabled();
+    if argv.is_empty() {
+        eprintln!("[错误] 缺少程序名");
+        return 1;
+    }
+    let program = argv[0].as_str();
+    let args = &argv[1..];
+
+    let paths = config::Paths::resolve();
+    let effective = config::load_readonly(&paths);
+    let protected = server::protected_paths();
+    let action = policy::Action::Argv {
+        program,
+        args,
+        cwd,
+    };
+    let verdict = effective.policy.evaluate(&action, &protected);
+    match verdict.decision {
+        policy::Decision::Deny => {
+            eprintln!(
+                "{}",
+                c(
+                    C_RED,
+                    &format!("[策略拒绝] {}：{}", verdict.rule_id, verdict.reason),
+                    on
+                )
+            );
+            return 1;
+        }
+        policy::Decision::Confirm => {
+            eprintln!(
+                "{}",
+                c(
+                    C_YELLOW,
+                    &format!("[需要确认] {}：{}", verdict.rule_id, verdict.reason),
+                    on
+                )
+            );
+            eprintln!(
+                "{}",
+                c(
+                    C_DIM,
+                    "--as-user 在本地执行，没有服务端确认通道；请先把该程序加入 allow 规则",
+                    on
+                )
+            );
+            return 3;
+        }
+        policy::Decision::Allow => {}
+    }
+
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    if let Some(c) = cwd {
+        cmd.current_dir(c);
+    }
+
+    // `--capture`：捕获后走中继同一套解码。默认直通，让 TUI/交互式程序正常；
+    // 但 wsl.exe 这类输出 UTF-16 的程序直通到终端会花屏，需要捕获解码。
+    if capture {
+        return match cmd.output() {
+            Ok(o) => {
+                let out = exec::decode_output(&o.stdout);
+                let err = exec::decode_output(&o.stderr);
+                if !out.is_empty() {
+                    print!("{out}");
+                }
+                if !err.is_empty() {
+                    eprint!("{err}");
+                }
+                o.status.code().unwrap_or(-1)
+            }
+            Err(e) => {
+                eprintln!("[错误] 启动失败: {e}");
+                1
+            }
+        };
+    }
+
+    match cmd.status() {
+        Ok(st) => st.code().unwrap_or(-1),
+        Err(e) => {
+            eprintln!("[错误] 启动失败: {e}");
+            1
+        }
+    }
+}
+
+/// `Conduit op <操作名> [--target X] [--json] [--timeout MS]`
 ///
 /// 结构化操作：不涉及命令字符串，参数由服务端按固定语义处理。
+/// `explain`：只判不跑。
+///
+/// 结论取自 `Policy::explain`，与 `exec`/`run` 走的是同一条判定链，因此
+/// 「explain 说会放行」和「exec 真的执行」不会出现分歧。区别是它不连管道、
+/// 不读令牌、不产生任何副作用，用来在改策略前确认影响范围。
+fn explain_command(args: &[String]) -> Result<(), String> {
+    let on = color_enabled();
+    let mut cwd: Option<String> = None;
+    let mut want_shell = false;
+    let mut json = false;
+    let mut rest: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cwd" => {
+                i += 1;
+                cwd = args.get(i).cloned();
+                if cwd.is_none() {
+                    return Err("--cwd 需要一个目录".into());
+                }
+            }
+            "--shell" => want_shell = true,
+            "--json" => json = true,
+            "--" => {
+                rest.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if rest.is_empty() {
+        return Err(
+            "用法: Conduit explain [--shell] [--cwd <目录>] [--json] <程序|命令> [参数...]".into(),
+        );
+    }
+
+    // 先把可能属于 shell 的字符串落成 String，避免 Action 借用临时值
+    let merged_cmd = if want_shell {
+        Some(rest.join(" "))
+    } else {
+        None
+    };
+    let action = match merged_cmd.as_deref() {
+        Some(cmd) => policy::Action::Shell {
+            command: cmd,
+            cwd: cwd.as_deref(),
+        },
+        None => policy::Action::Argv {
+            program: rest[0].as_str(),
+            args: &rest[1..],
+            cwd: cwd.as_deref(),
+        },
+    };
+
+    let paths = config::Paths::resolve();
+    let effective = config::load(&paths);
+    if effective.policy.is_degraded() {
+        eprintln!("[警告] 当前策略处于降级状态，解释结果可能与预期不符");
+    }
+    let protected = server::protected_paths();
+    let (verdict, steps) = effective.policy.explain(&action, &protected);
+
+    let describe = match &action {
+        policy::Action::Shell { command, .. } => format!("shell: {command}"),
+        policy::Action::Argv { program, args, .. } => {
+            if args.is_empty() {
+                format!("argv: {program}")
+            } else {
+                format!("argv: {program} {}", args.join(" "))
+            }
+        }
+        policy::Action::Op { op, target } => match target {
+            Some(t) => format!("op: {} {}", op.as_str(), t),
+            None => format!("op: {}", op.as_str()),
+        },
+    };
+
+    if json {
+        let payload = serde_json::json!({
+            "decision": verdict.decision.as_str(),
+            "rule_id": verdict.rule_id,
+            "reason": verdict.reason,
+            "request": describe,
+            "steps": steps.iter().map(|s| serde_json::json!({
+                "layer": s.layer,
+                "decided": s.decided,
+                "rule_id": s.rule_id,
+                "detail": s.detail,
+            })).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+        return Ok(());
+    }
+
+    println!("{} {}", c(C_BOLD, "判定对象:", on), describe);
+    println!("{}", c(C_DIM, "────────────────────────────────────────────────────────", on));
+    for (idx, s) in steps.iter().enumerate() {
+        let mark = if s.decided {
+            c(C_RED, "◀ 决定", on)
+        } else {
+            c(C_DIM, "·", on)
+        };
+        println!("  {}. {:<16} {} {}", idx + 1, s.layer, mark, s.detail);
+    }
+    println!("{}", c(C_DIM, "────────────────────────────────────────────────────────", on));
+    let verdict_color = match verdict.decision {
+        policy::Decision::Allow => C_GREEN,
+        policy::Decision::Confirm => C_YELLOW,
+        policy::Decision::Deny => C_RED,
+    };
+    println!(
+        "{} {}  ({})",
+        c(C_BOLD, "结论:", on),
+        c(verdict_color, verdict.decision.as_str(), on),
+        verdict.rule_id
+    );
+    println!("{} {}", c(C_BOLD, "说明:", on), verdict.reason);
+    Ok(())
+}
+
 fn parse_op(args: &[String]) -> Result<i32, String> {
     let mut json_mode = false;
     let mut target: Option<String> = None;
@@ -512,7 +799,7 @@ fn parse_op(args: &[String]) -> Result<i32, String> {
 
     let Some(op) = name else {
         return Err(
-            "用法: AI-Root op <query_system_info|query_service|restart_service|read_state_file> [--target X]"
+            "用法: Conduit op <query_system_info|query_service|restart_service|read_state_file> [--target X]"
                 .into(),
         );
     };
@@ -525,6 +812,8 @@ fn parse_op(args: &[String]) -> Result<i32, String> {
             target,
             cwd: None,
             timeout_ms,
+            background: false,
+            as_user: false,
         },
         json_mode,
     ))
@@ -555,6 +844,39 @@ fn require_admin() -> Result<(), String> {
     }
 }
 
+/// 以管理员身份重新拉起自身并等待结束（会弹一次 UAC）。
+///
+/// 用途：动作本身需要写受 ACL 保护的目录，而当前进程只是普通用户 ——
+/// `update` 替换部署目录里的二进制就是这种情况：停服务有 install 授权的
+/// STOP/START 就够了，但写 `%ProgramData%\Conduit` 需要提权。
+fn relaunch_self_elevated(subargs: &[&str]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("取自身路径失败: {e}"))?;
+    let quoted_args = subargs
+        .iter()
+        .map(|a| format!("'{}'", a.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "try {{ $p = Start-Process -FilePath '{}' -ArgumentList @({quoted_args}) -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit 1 }}",
+        exe.display().to_string().replace('\'', "''")
+    );
+    let status = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script.as_str(),
+        ])
+        .status()
+        .map_err(|e| format!("拉起提权进程失败: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("提权进程未成功完成（UAC 被拒或更新失败），部署目录未改动".into())
+    }
+}
+
 fn show_pending() {
     let dir = common::data_dir();
     let list = consent::list(&dir);
@@ -580,15 +902,15 @@ fn show_pending() {
         println!("    风险  : {}", c(C_YELLOW, &r.risk, on));
         println!(
             "    操作  : {}  /  {}",
-            c(C_CYAN, &format!("AI-Root approve {}", r.id), on),
-            c(C_CYAN, &format!("AI-Root deny {}", r.id), on)
+            c(C_CYAN, &format!("Conduit approve {}", r.id), on),
+            c(C_CYAN, &format!("Conduit deny {}", r.id), on)
         );
     }
 }
 
 fn do_approve(id: Option<&str>) -> Result<(), String> {
     let Some(id) = id else {
-        return Err("用法: AI-Root approve <请求ID>（用 AI-Root pending 查看）".into());
+        return Err("用法: Conduit approve <请求ID>（用 Conduit pending 查看）".into());
     };
     require_admin()?;
     let dir = common::data_dir();
@@ -603,7 +925,7 @@ fn do_approve(id: Option<&str>) -> Result<(), String> {
 
 fn do_deny(id: Option<&str>) -> Result<(), String> {
     let Some(id) = id else {
-        return Err("用法: AI-Root deny <请求ID>".into());
+        return Err("用法: Conduit deny <请求ID>".into());
     };
     require_admin()?;
     let dir = common::data_dir();
@@ -622,7 +944,7 @@ fn show_policy() -> Result<(), String> {
     let eff = config::load_readonly(&paths);
     let p = &eff.policy;
 
-    println!("{}", c(C_BOLD, "AI-Root 授权策略", on));
+    println!("{}", c(C_BOLD, "Conduit 授权策略", on));
     println!("  策略文件: {}", paths.policy().display());
     println!("  规则目录: {}", paths.rules_dir().display());
     println!(
@@ -682,7 +1004,7 @@ fn show_policy() -> Result<(), String> {
         "{}",
         c(
             C_DIM,
-            "改配置后执行 `AI-Root config check`；策略/规则文件受 ACL 保护，需管理员编辑",
+            "改配置后执行 `Conduit config check`；策略/规则文件受 ACL 保护，需管理员编辑",
             on
         )
     );
@@ -691,7 +1013,7 @@ fn show_policy() -> Result<(), String> {
 
 fn show_signature(path: Option<&str>) -> Result<(), String> {
     let Some(path) = path else {
-        return Err("用法: AI-Root signature <exe 路径>".into());
+        return Err("用法: Conduit signature <exe 路径>".into());
     };
     let p = std::path::Path::new(path);
     // 只读加载：展示签名不应创建策略文件
@@ -749,7 +1071,7 @@ fn show_signature(path: Option<&str>) -> Result<(), String> {
 
 fn do_trust_publisher(path: Option<&str>) -> Result<(), String> {
     let Some(path) = path else {
-        return Err("用法: AI-Root trust-publisher <已签名的 AI-Root.exe>".into());
+        return Err("用法: Conduit trust-publisher <已签名的 Conduit.exe>".into());
     };
     require_admin()?;
     let p = std::path::Path::new(path);
@@ -782,13 +1104,13 @@ fn do_trust_publisher(path: Option<&str>) -> Result<(), String> {
 /// 解析 `run` 子命令参数，装载命令文本后交给 client_run。
 ///
 /// 支持调用形态：
-///   AI-Root run "单行命令"
-///   AI-Root run --file <脚本路径>   读取脚本文件（多行）
-///   AI-Root run --stdin            从标准输入读取脚本（多行）
-///   AI-Root run --timeout <毫秒>   覆盖默认 60s 超时（上限 10 分钟，服务端钳制）
-///   AI-Root run --cwd <目录>       指定命令工作目录（默认 SYSTEM 的 System32）
-///   AI-Root run --json             结构化 JSON 输出（AI 消费方推荐）
-///   AI-Root run -- <命令>          显式分隔符：`--` 之后全部原样视为命令（含 - 开头参数）
+///   Conduit run "单行命令"
+///   Conduit run --file <脚本路径>   读取脚本文件（多行）
+///   Conduit run --stdin            从标准输入读取脚本（多行）
+///   Conduit run --timeout <毫秒>   覆盖默认 60s 超时（上限 10 分钟，服务端钳制）
+///   Conduit run --cwd <目录>       指定命令工作目录（默认 SYSTEM 的 System32）
+///   Conduit run --json             结构化 JSON 输出（AI 消费方推荐）
+///   Conduit run -- <命令>          显式分隔符：`--` 之后全部原样视为命令（含 - 开头参数）
 ///
 /// 含换行符的内容会被服务端识别为「脚本模式」，此时 `&`/`&&`/`|`/`()` 恢复 cmd 正常语义，
 /// 这是 AI 批量自治多命令时的推荐路径。
@@ -870,6 +1192,8 @@ fn parse_and_run(args: &[String]) -> Result<i32, String> {
             target: None,
             cwd,
             timeout_ms,
+            background: false,
+            as_user: false,
         },
         json_mode,
     ))
@@ -892,7 +1216,7 @@ fn wait_key() {
     let _ = std::io::stdin().read(&mut b);
 }
 
-/// `AI-Root tail` 的事件过滤条件（由 --caller/--type/--since 解析）。
+/// `Conduit tail` 的事件过滤条件（由 --caller/--type/--since 解析）。
 struct TailFilter {
     /// caller 字段包含该子串（大小写不敏感）即匹配
     caller: Option<String>,
@@ -991,16 +1315,290 @@ fn event_matches(line: &str, f: &TailFilter) -> bool {
     true
 }
 
-/// `AI-Root tail`：实时跟随 events.jsonl，终端打印 AI 操作信息流。
+/// `Conduit tail`：实时跟随 events.jsonl，终端打印 AI 操作信息流。
 /// 先按过滤条件回放历史（过多则只显示最近 TAIL_INITIAL_MAX 行，避免打开即刷屏），
 /// 再每 300ms 增量读取新增事件并应用同一过滤，直到 Ctrl+C。
+/// 把作业 id 前缀解析成完整 id。完整 id 直接命中；否则要求前缀唯一。
+fn resolve_job_prefix(dir: &std::path::Path, prefix: &str) -> Result<String, String> {
+    if dir.join(format!("{prefix}.json")).is_file() {
+        return Ok(prefix.to_string());
+    }
+    let mut hits: Vec<String> = std::fs::read_dir(dir)
+        .map_err(|e| format!("读取作业目录失败: {e}"))?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.strip_suffix(".json").map(|s| s.to_string())
+        })
+        .filter(|n| n.starts_with(prefix))
+        .collect();
+    hits.sort();
+    hits.dedup();
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        0 => Err(format!("找不到作业 {prefix}")),
+        n => Err(format!(
+            "前缀 `{prefix}` 命中 {n} 个作业，请多输几位：{}",
+            hits.join(", ")
+        )),
+    }
+}
+
+/// `job`：后台作业的查看、等待与终止。
+///
+/// - `Conduit job`               列出所有作业
+/// - `Conduit job <id>`          查看状态与输出
+/// - `Conduit job <id> --wait`   阻塞到结束（默认 60s，可 --timeout）
+/// - `Conduit job <id> --kill`   终止该作业（经中继用 SYSTEM 调 taskkill）
+fn job_command(args: &[String]) -> Result<(), String> {
+    let on = color_enabled();
+    let json_mode = args.iter().any(|a| a == "--json");
+    let wait = args.iter().any(|a| a == "--wait");
+    let kill = args.iter().any(|a| a == "--kill");
+    let mut timeout_ms: u64 = 60_000;
+
+    let mut id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    timeout_ms = v.parse().map_err(|_| format!("--timeout 无效: {v}"))?;
+                }
+            }
+            "--json" | "--wait" | "--kill" => {}
+            other if !other.starts_with("--") && id.is_none() => {
+                id = Some(other.to_string());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let dir = common::data_dir().join("jobs");
+    let load = |jid: &str| -> Option<serde_json::Value> {
+        let text = std::fs::read_to_string(dir.join(format!("{jid}.json"))).ok()?;
+        serde_json::from_str(&text).ok()
+    };
+
+    // 无 id：列出全部
+    let Some(id) = id else {
+        let mut rows: Vec<(String, serde_json::Value)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|x| x.to_str()) else {
+                    continue;
+                };
+                if stem.starts_with("asu-") {
+                    continue;
+                }
+                if let Some(v) = load(stem) {
+                    rows.push((stem.to_string(), v));
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        if rows.is_empty() {
+            eprintln!("{}", c(C_DIM, "没有后台作业", on));
+            return Ok(());
+        }
+        if json_mode {
+            let payload: Vec<serde_json::Value> = rows.iter().map(|(_, v)| v.clone()).collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+            return Ok(());
+        }
+        println!("{}", c(C_BOLD, "后台作业:", on));
+        for (jid, v) in &rows {
+            println!(
+                "  {:<18} {:<9} exit={:<4} pid={}",
+                jid,
+                v.get("state").and_then(|x| x.as_str()).unwrap_or("?"),
+                v.get("exit_code")
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                v.get("pid")
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            );
+        }
+        return Ok(());
+    };
+
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("非法 job id: {id}"));
+    }
+    // 支持前缀：作业 id 是时间戳，每次完整复制很烦，输前几位能唯一命中即可
+    let id = resolve_job_prefix(&dir, &id)?;
+
+    // --kill：拿 pid 后经中继以 SYSTEM 身份 taskkill
+    if kill {
+        let Some(status) = load(&id) else {
+            return Err(format!("找不到作业 {id}"));
+        };
+        let Some(pid) = status.get("pid").and_then(|v| v.as_u64()) else {
+            return Err(format!("作业 {id} 没有可用 pid"));
+        };
+        println!("{} {} (pid={pid})", c(C_DIM, "终止作业:", on), id);
+        let code = client_call(
+            CallSpec {
+                op: Some("run_argv".into()),
+                argv: Some(vec![
+                    "taskkill.exe".into(),
+                    "/F".into(),
+                    "/PID".into(),
+                    pid.to_string(),
+                ]),
+                command: None,
+                target: None,
+                cwd: None,
+                timeout_ms: 30_000,
+                background: false,
+                as_user: false,
+            },
+            false,
+        );
+        if code != 0 {
+            return Err(format!("taskkill 退出码 {code}"));
+        }
+    }
+
+    // --wait：轮询到 finished
+    if wait {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            match load(&id) {
+                Some(v) if v.get("state").and_then(|x| x.as_str()) == Some("finished") => break,
+                Some(_) => {}
+                None => return Err(format!("找不到作业 {id}")),
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("等待作业 {id} 超时（{timeout_ms} ms）"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
+    let Some(status) = load(&id) else {
+        return Err(format!("找不到作业 {id}（{}）", dir.display()));
+    };
+    // 按原始字节读再用中继同一套解码逻辑：ping/robocopy 这类输出是 GBK，
+    // read_to_string 会直接 Err，被 unwrap_or_default 吞成空串。
+    let out = std::fs::read(dir.join(format!("{id}.out")))
+        .map(|b| exec::decode_output(&b))
+        .unwrap_or_default();
+    let err = std::fs::read(dir.join(format!("{id}.err")))
+        .map(|b| exec::decode_output(&b))
+        .unwrap_or_default();
+
+    if json_mode {
+        let payload = serde_json::json!({
+            "status": status,
+            "stdout": out,
+            "stderr": err,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "{} {}  ({})",
+        c(C_BOLD, "作业:", on),
+        id,
+        status
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+    );
+    if let Some(pid) = status.get("pid") {
+        println!("  {} {pid}", c(C_DIM, "pid:", on));
+    }
+    if let Some(code) = status.get("exit_code") {
+        println!("  {} {code}", c(C_DIM, "exit:", on));
+    }
+    if !out.is_empty() {
+        println!("{}", out);
+    }
+    if !err.is_empty() {
+        eprint!("{}", c(C_RED, &err, on));
+    }
+    Ok(())
+}
+
+/// `log`：一次性读取事件流并按条件过滤，不跟随。
+///
+/// 与 `tail` 的分工：`tail` 给人盯屏，`log` 给程序查询 —— 支持 `--json`
+/// 原样输出每一行事件，便于直接喂给 jq 或别的消费方。
+fn log_command(args: &[String]) -> Result<(), String> {
+    let on = color_enabled();
+    let filter = parse_tail_filter(args);
+    let json_mode = args.iter().any(|a| a == "--json");
+
+    let mut limit: usize = 200;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--limit" {
+            let raw = args.get(i + 1).ok_or("--limit 需要一个数字")?;
+            limit = raw
+                .parse()
+                .map_err(|_| format!("--limit 需要正整数，收到 {raw:?}"))?;
+            if limit == 0 {
+                return Err("--limit 必须大于 0".into());
+            }
+        }
+        i += 1;
+    }
+
+    let (lines, _) = common::read_events_since(0);
+    let matched: Vec<String> = lines
+        .into_iter()
+        .filter(|l| event_matches(l, &filter))
+        .collect();
+    let total = matched.len();
+    if total == 0 {
+        eprintln!("{}", c(C_DIM, "没有匹配的事件", on));
+        return Ok(());
+    }
+    if total > limit {
+        eprintln!(
+            "{}",
+            c(
+                C_DIM,
+                &format!("… 已省略 {} 条更早事件，仅显示最近 {}", total - limit, limit),
+                on
+            )
+        );
+    }
+    for line in &matched[total.saturating_sub(limit)..] {
+        if json_mode {
+            println!("{line}");
+        } else {
+            println!("{}", event_line_text(line, on));
+        }
+    }
+    Ok(())
+}
+
 fn tail_events(args: &[String]) {
     let on = color_enabled();
     let filter = parse_tail_filter(args);
     let mut offset: u64 = 0;
     println!(
         "{} {}",
-        c(C_DIM, "[AI-Root tail]", on),
+        c(C_DIM, "[Conduit tail]", on),
         c(C_DIM, "实时事件流（Ctrl+C 退出）", on)
     );
     if let Some(cv) = &filter.caller {
@@ -1153,7 +1751,7 @@ fn default_timeout_ms() -> u64 {
 fn config_path() {
     let p = config::Paths::resolve();
     let on = color_enabled();
-    println!("{}", c(C_BOLD, "AI-Root 配置路径", on));
+    println!("{}", c(C_BOLD, "Conduit 配置路径", on));
     println!("  机器级目录  : {}", p.machine.display());
     println!("    授权策略  : {}", p.policy().display());
     println!("    规则目录  : {}", p.rules_dir().display());
@@ -1170,7 +1768,7 @@ fn config_check() -> Result<(), String> {
     let eff = config::load_readonly(&paths);
     let on = color_enabled();
 
-    println!("{}", c(C_BOLD, "AI-Root 配置检查", on));
+    println!("{}", c(C_BOLD, "Conduit 配置检查", on));
     println!("  机器级: {}", paths.machine.display());
     println!("  用户级: {}", paths.user.display());
     println!();
@@ -1180,7 +1778,7 @@ fn config_check() -> Result<(), String> {
     match &eff.layers.admin {
         config::LayerState::Missing => {
             println!(
-                "  {} 授权策略    未初始化（首次 install 或 `AI-Root config init` 后生成）",
+                "  {} 授权策略    未初始化（首次 install 或 `Conduit config init` 后生成）",
                 c(C_DIM, "[--]  ", on)
             );
         }
@@ -1230,7 +1828,7 @@ fn config_check() -> Result<(), String> {
 
     if config::needs_layout_migration(&paths) {
         println!(
-            "  {} 旧布局     检测到 v1.1 扁平布局，执行 `AI-Root config migrate`（管理员）迁移",
+            "  {} 旧布局     检测到 v1.1 扁平布局，执行 `Conduit config migrate`（管理员）迁移",
             c(C_YELLOW, "[!!]  ", on)
         );
     }
@@ -1316,7 +1914,7 @@ fn config_show(json_mode: bool) -> Result<(), String> {
     }
 
     let on = color_enabled();
-    println!("{}", c(C_BOLD, "AI-Root 生效配置", on));
+    println!("{}", c(C_BOLD, "Conduit 生效配置", on));
     println!("  策略文件  : {}", paths.policy().display());
     println!("  规则目录  : {}", paths.rules_dir().display());
     println!("  用户配置  : {}（{}）", paths.user_file().display(), eff.layers.user.label());
@@ -1391,6 +1989,198 @@ fn config_show(json_mode: bool) -> Result<(), String> {
 }
 
 /// 生成默认管理员策略（已存在则不覆盖）
+/// `Conduit config set <key>=<value>` 或 `<key> <value>`。
+///
+/// 通过中继以 SYSTEM 身份改策略文件的顶层键：那份文件对安装用户只读，
+/// 过去只能写临时脚本去改。改动写回后服务端会立即校验，失败自动还原。
+fn config_set(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "用法: Conduit config set <key>=<value>（例：config set default_decision=allow）".into(),
+        );
+    }
+    let (key, value) = if args.len() == 1 {
+        match args[0].split_once('=') {
+            Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
+            None => {
+                return Err("缺少值：写成 key=value，或用空格分隔".into());
+            }
+        }
+    } else {
+        (args[0].clone(), args[1..].join(" "))
+    };
+    if key.is_empty() || value.is_empty() {
+        return Err("键和值都不能为空".into());
+    }
+    let code = client_call(
+        CallSpec {
+            op: Some("policy_edit".into()),
+            argv: None,
+            command: None,
+            target: Some(format!("{key}={value}")),
+            cwd: None,
+            timeout_ms: 30_000,
+            background: false,
+            as_user: false,
+        },
+        false,
+    );
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("config set 失败（退出码 {code}）"))
+    }
+}
+
+/// `Conduit doctor`：一条命令体检。
+///
+/// 把平时要分开跑的 status / config check / 日志检查汇总成一次输出，
+/// 并且把「能自动恢复但需要人知道」的状态（策略快照、降级、离群日志）也算进结论。
+fn doctor() -> Result<(), String> {
+    let on = color_enabled();
+    let mut warnings = 0usize;
+    let mut failures = 0usize;
+
+    println!(
+        "{} {}",
+        c(C_BOLD, "Conduit", on),
+        env!("CARGO_PKG_VERSION")
+    );
+    println!(
+        "{}",
+        c(C_DIM, "────────────────────────────────────────", on)
+    );
+
+    // 服务
+    match service::query_status() {
+        Ok(ServiceState::Running) => {
+            println!("  {} 服务      运行中", c(C_GREEN, "OK  ", on));
+        }
+        Ok(other) => {
+            println!("  {} 服务      状态 {:?}", c(C_YELLOW, "WARN", on), other);
+            warnings += 1;
+        }
+        Err(_) => {
+            println!("  {} 服务      未安装或不可访问", c(C_RED, "FAIL", on));
+            failures += 1;
+        }
+    }
+
+    // 共享令牌
+    if common::read_token().is_some() {
+        println!("  {} 令牌      已就绪", c(C_GREEN, "OK  ", on));
+    } else {
+        println!("  {} 令牌      缺失（需 Conduit install）", c(C_RED, "FAIL", on));
+        failures += 1;
+    }
+
+    // 启用开关
+    if common::is_enabled() {
+        println!("  {} 启用标志  开", c(C_GREEN, "OK  ", on));
+    } else {
+        println!(
+            "  {} 启用标志  关（enabled.flag 不存在，中继不接请求）",
+            c(C_YELLOW, "WARN", on)
+        );
+        warnings += 1;
+    }
+
+    // 策略
+    let paths = config::Paths::resolve();
+    let eff = config::load_readonly(&paths);
+    let rule_count = eff.policy.file.rules.len();
+    if eff.policy.is_degraded() {
+        println!(
+            "  {} 策略      降级（只放行只读查询）",
+            c(C_RED, "FAIL", on)
+        );
+        failures += 1;
+    } else {
+        println!(
+            "  {} 策略      模式={} 默认={} 规则={}",
+            c(C_GREEN, "OK  ", on),
+            eff.policy.file.mode.as_str(),
+            eff.policy.file.default_decision.as_str(),
+            rule_count
+        );
+    }
+
+    // 自愈快照
+    let snap = paths.state().join("policy.last-good.toml");
+    if snap.is_file() {
+        println!(
+            "  {} 快照      {}",
+            c(C_GREEN, "OK  ", on),
+            snap.display()
+        );
+    } else {
+        println!(
+            "  {} 快照      尚未生成（下次成功加载后写入，用于策略解析失败时自愈）",
+            c(C_YELLOW, "WARN", on)
+        );
+        warnings += 1;
+    }
+
+    // 审计流
+    let events = common::events_path();
+    match std::fs::metadata(&events) {
+        Ok(m) => {
+            let mb = m.len() as f64 / 1024.0 / 1024.0;
+            let line = format!("  {} 审计      {}（{:.1} MB）", c(C_GREEN, "OK  ", on), events.display(), mb);
+            println!("{line}");
+            if mb > 50.0 {
+                println!(
+                    "             {}审计流偏大，考虑归档",
+                    c(C_YELLOW, "! ", on)
+                );
+                warnings += 1;
+            }
+        }
+        Err(_) => {
+            println!("  {} 审计      尚未写入（还没有执行记录）", c(C_DIM, "--  ", on));
+        }
+    }
+
+    // 未清理的策略坏文件
+    let broken: Vec<_> = std::fs::read_dir(paths.policy().parent().unwrap_or(std::path::Path::new(".")))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("policy.toml.broken-")
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !broken.is_empty() {
+        println!(
+            "  {} 坏文件    {} 份 policy.toml.broken-*（曾自愈）",
+            c(C_YELLOW, "WARN", on),
+            broken.len()
+        );
+        warnings += 1;
+    }
+
+    println!(
+        "{}",
+        c(C_DIM, "────────────────────────────────────────", on)
+    );
+    if failures > 0 {
+        println!(
+            "{} {} 项失败、{} 项警告",
+            c(C_RED, "结论:", on),
+            failures,
+            warnings
+        );
+    } else if warnings > 0 {
+        println!("{} {} 项警告，功能可用", c(C_YELLOW, "结论:", on), warnings);
+    } else {
+        println!("{} 全部正常", c(C_GREEN, "结论:", on));
+    }
+    Ok(())
+}
+
 fn config_init() -> Result<(), String> {
     require_admin()?;
     let paths = config::Paths::resolve();
@@ -1405,7 +2195,7 @@ fn config_init() -> Result<(), String> {
     let _ = common::set_dir_acl(&paths.machine);
     config::invalidate_cache();
     println!("[ok] 已生成默认策略: {}", paths.policy().display());
-    println!("  下一步: `AI-Root config check` 校验，或直接 `AI-Root install`");
+    println!("  下一步: `Conduit config check` 校验，或直接 `Conduit install`");
     Ok(())
 }
 
@@ -1420,7 +2210,7 @@ fn config_migrate() -> Result<(), String> {
     for a in actions {
         println!("  - {a}");
     }
-    println!("  提示: 旧版本 AI-Root 无法读取新布局（回滚方法见 docs/配置说明.md）");
+    println!("  提示: 旧版本 Conduit 无法读取新布局（回滚方法见 docs/配置说明.md）");
     Ok(())
 }
 
@@ -1428,60 +2218,74 @@ fn print_help(on: bool) {
     let title = c(
         C_BOLD,
         &format!(
-            "AI-Root v{} —— LocalSystem 受控提权中继（策略 + 确认）",
+            "Conduit v{} —— LocalSystem 受控提权中继（策略 + 确认）",
             env!("CARGO_PKG_VERSION")
         ),
         on,
     );
     let body = r#"
 用法:
-  AI-Root install      注册为 LocalSystem 自启服务（需管理员，首次一次性）
-  AI-Root grant        对已存在服务补发用户 STOP/START 授权（需管理员）
-  AI-Root uninstall    卸载服务（需管理员）
-  AI-Root rotate-token 轮换共享令牌（服务端自动热加载，旧令牌立即失效）
-  AI-Root start        启动服务（install 授权后非提权即可）
-  AI-Root stop         停止服务（install 授权后非提权即可）
-  AI-Root update <exe> 自主更新（需签名验证 + 信任根；不再接受任意 PE）
-  AI-Root exec <程序> [参数...]  结构化执行，不经 shell（策略可精确授权，推荐）
-  AI-Root op <操作> [--target X] 结构化操作（query_system_info / query_service /
+  Conduit install      注册为 LocalSystem 自启服务（需管理员，首次一次性）
+  Conduit grant        对已存在服务补发用户 STOP/START 授权（需管理员）
+  Conduit uninstall    卸载服务（需管理员）
+  Conduit rotate-token 轮换共享令牌（服务端自动热加载，旧令牌立即失效）
+  Conduit start        启动服务（install 授权后非提权即可）
+  Conduit stop         停止服务（install 授权后非提权即可）
+  Conduit update <exe> 自主更新（需签名验证 + 信任根；不再接受任意 PE）
+  Conduit exec <程序> [参数...]  结构化执行，不经 shell（策略可精确授权，推荐）
+  Conduit exec --background ...  后台执行，立即返回 job id（跳过 10 分钟上限）
+  Conduit exec --as-user ...     以调用方用户身份执行（WSL / 用户级操作，非 SYSTEM）
+  Conduit exec --capture ...     捕获输出后解码（配合 --as-user，修 UTF-16 花屏）
+  Conduit job <id> [--json]      查看后台作业状态与输出（id 支持唯一前缀）
+  Conduit job                    列出所有后台作业
+  Conduit job <id> --wait        阻塞到作业结束（默认 60s，可 --timeout）
+  Conduit job <id> --kill        终止作业（经中继以 SYSTEM 身份 taskkill）
+  Conduit explain <程序> [参数...]  只判不跑：打印完整判定链与最终决策
+  Conduit explain --shell <命令>   以 shell 形态判定（不执行）
+  Conduit explain --json           判定结果供程序消费
+  Conduit op <操作> [--target X] 结构化操作（query_system_info / query_service /
                                  restart_service / read_state_file）
-  AI-Root pending      查看待确认请求（需人工批准的操作）
-  AI-Root approve <id> 批准一条待确认请求（需管理员）
-  AI-Root deny <id>    拒绝一条待确认请求（需管理员）
-  AI-Root policy       查看当前授权策略与自动允许范围
-  AI-Root config check 校验全部配置层（默认/用户/管理员/规则目录），有错返回非零
-  AI-Root config show  显示合并后的生效配置与路径（--json 供程序消费）
-  AI-Root config path  打印各配置文件路径
-  AI-Root config init  生成默认管理员策略（管理员，已存在则不覆盖）
-  AI-Root config migrate  执行旧布局/旧格式迁移（管理员）
-  AI-Root signature <exe>        查看 Authenticode 签名与信任状态
-  AI-Root trust-publisher <exe>  把该证书加入 update 信任根（需管理员）
-  AI-Root --version    打印版本
-  AI-Root status       查询服务状态
-  AI-Root server       前台管道服务模式（测试用）
-  AI-Root run <命令>             连接管道并执行命令（非提权即可）
-  AI-Root run --file <脚本>      以脚本模式执行多行命令（&/&& 正常）
-  AI-Root run --stdin            从标准输入读取脚本执行
-  AI-Root run --timeout <毫秒>   覆盖默认 60s 超时（上限 10 分钟）
-  AI-Root run --cwd <目录>       指定命令工作目录（默认 SYSTEM 的 System32）
-  AI-Root run --json             结构化 JSON 输出（AI 消费方推荐）
-  AI-Root run -- <命令>          `--` 后全部原样作为命令（含 - 开头参数）
-  AI-Root tail                   实时跟随事件流（终端实时查看 AI 操作，Ctrl+C 退出）
-  AI-Root tail --type exec_done  仅显示执行完成事件
-  AI-Root tail --caller DOMAIN\\user   仅显示指定调用者
-  AI-Root tail --since 5m        仅显示最近 5 分钟内的事件（支持 s/m/h/d）
-  AI-Root --service    [内部] SCM 派发入口
+  Conduit pending      查看待确认请求（需人工批准的操作）
+  Conduit approve <id> 批准一条待确认请求（需管理员）
+  Conduit deny <id>    拒绝一条待确认请求（需管理员）
+  Conduit policy       查看当前授权策略与自动允许范围
+  Conduit config check 校验全部配置层（默认/用户/管理员/规则目录），有错返回非零
+  Conduit config show  显示合并后的生效配置与路径（--json 供程序消费）
+  Conduit config path  打印各配置文件路径
+  Conduit config init  生成默认管理员策略（管理员，已存在则不覆盖）
+  Conduit config set <k>=<v>  受控修改策略顶层键（走审计，写坏自动还原）
+  Conduit config migrate  执行旧布局/旧格式迁移（管理员）
+  Conduit signature <exe>        查看 Authenticode 签名与信任状态
+  Conduit trust-publisher <exe>  把该证书加入 update 信任根（需管理员）
+  Conduit --version    打印版本
+  Conduit status       查询服务状态
+  Conduit doctor       一条命令体检（服务/令牌/策略/快照/审计/坏文件）
+  Conduit server       前台管道服务模式（测试用）
+  Conduit run <命令>             连接管道并执行命令（非提权即可）
+  Conduit run --file <脚本>      以脚本模式执行多行命令（&/&& 正常）
+  Conduit run --stdin            从标准输入读取脚本执行
+  Conduit run --timeout <毫秒>   覆盖默认 60s 超时（上限 10 分钟）
+  Conduit run --cwd <目录>       指定命令工作目录（默认 SYSTEM 的 System32）
+  Conduit run --json             结构化 JSON 输出（AI 消费方推荐）
+  Conduit run -- <命令>          `--` 后全部原样作为命令（含 - 开头参数）
+  Conduit tail                   实时跟随事件流（终端实时查看 AI 操作，Ctrl+C 退出）
+  Conduit log [--caller X] [--type Y] [--since 1h] [--limit N] [--json]
+                                 一次性查询事件流（不跟随，程序消费用）
+  Conduit tail --type exec_done  仅显示执行完成事件
+  Conduit tail --caller DOMAIN\\user   仅显示指定调用者
+  Conduit tail --since 5m        仅显示最近 5 分钟内的事件（支持 s/m/h/d）
+  Conduit --service    [内部] SCM 派发入口
 
 示例:
-  AI-Root run "whoami"                          # 应以 NT AUTHORITY\SYSTEM 身份返回
-  AI-Root run "pnputil /enum-devices"
-  AI-Root run --file C:\tmp\batch.cmd           # 多行脚本，&/&&/| 均正常
-  echo 命令行 & pnputil /enum-devices | AI-Root run --stdin
-  AI-Root run --timeout 5000 "ping -n 10 127.0.0.1"   # 5 秒超时杀进程树
-  AI-Root run --cwd C:\tmp "dir"                # 在 C:\tmp 下执行
-  AI-Root run --json "whoami"                   # JSON 输出（含 run_id/duration_ms/caller/timed_out）
-  AI-Root update D:\AI-Root-target\...\AI-Root.exe   # AI 自主更新（零 UAC）
-  AI-Root rotate-token                             # 轮换令牌（SYSTEM 凭据，勿入日志）
+  Conduit run "whoami"                          # 应以 NT AUTHORITY\SYSTEM 身份返回
+  Conduit run "pnputil /enum-devices"
+  Conduit run --file C:\tmp\batch.cmd           # 多行脚本，&/&&/| 均正常
+  echo 命令行 & pnputil /enum-devices | Conduit run --stdin
+  Conduit run --timeout 5000 "ping -n 10 127.0.0.1"   # 5 秒超时杀进程树
+  Conduit run --cwd C:\tmp "dir"                # 在 C:\tmp 下执行
+  Conduit run --json "whoami"                   # JSON 输出（含 run_id/duration_ms/caller/timed_out）
+  Conduit update D:\Conduit-target\...\Conduit.exe   # AI 自主更新（零 UAC）
+  Conduit rotate-token                             # 轮换令牌（SYSTEM 凭据，勿入日志）
 "#;
     // 小节标题上色（用法/示例），其余正文保持原样。
     let body = body

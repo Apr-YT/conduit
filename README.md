@@ -1,21 +1,21 @@
-# AI-Root
+# Conduit
 
 [![CI](https://github.com/Apr-YT/Ai-root/actions/workflows/ci.yml/badge.svg)](https://github.com/Apr-YT/Ai-root/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable%20%7C%20edition%202021-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg)](#平台支持)
-[![Tests](https://img.shields.io/badge/tests-177%20passed-brightgreen.svg)](#测试)
+[![Tests](https://img.shields.io/badge/tests-204%20passed-brightgreen.svg)](#测试)
 
 用命名管道把命令转交给 LocalSystem 服务执行，让非提权的智能体进程拿到 SYSTEM 权限，不需要 UAC 弹窗。装一次服务，之后靠一个共享令牌和一份服务端授权策略运行。
 
 ```text
 AI 智能体（非提权进程）
   │
-  ├─ 读 %ProgramData%\AI-Root\secrets\token.txt
-  ├─ 连命名管道 \\.\pipe\AI-Root，发「令牌 + 请求」
+  ├─ 读 %ProgramData%\Conduit\secrets\token.txt
+  ├─ 连命名管道 \\.\pipe\Conduit，发「令牌 + 请求」
   │
   ▼
-AI-Root 服务（LocalSystem）
+Conduit 服务（LocalSystem）
   │
   ├─ 校验令牌
   ├─ 策略判定：Allow / Confirm / Deny
@@ -49,7 +49,7 @@ AI-Root 服务（LocalSystem）
 
 ## 为什么需要
 
-智能体要装驱动、改注册表、写系统目录时，UAC 弹窗会打断无人值守流程。AI-Root 把提权一次性解决掉：
+智能体要装驱动、改注册表、写系统目录时，UAC 弹窗会打断无人值守流程。Conduit 把提权一次性解决掉：
 
 - 管理员执行一次 `install`，注册 LocalSystem 自启服务。
 - 之后智能体以普通用户身份连命名管道，由服务代为执行，不再提权。
@@ -61,7 +61,7 @@ AI-Root 服务（LocalSystem）
 
 ## 快速开始
 
-只想用现成的：下载 Release 里的 `AI-Root.exe`，不用构建，直接跳到[部署](#部署仅需一次管理员)。  
+只想用现成的：下载 Release 里的 `Conduit.exe`，不用构建，直接跳到[部署](#部署仅需一次管理员)。  
 要自己编译，走下面三条命令。
 
 从源码到可用：
@@ -80,8 +80,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev.ps1 -Action inst
 之后（任意用户，无需提权）：
 
 ```powershell
-AI-Root exec whoami             # → nt authority\system
-AI-Root run --json "whoami"     # 传统 shell 路径，默认需人工确认
+Conduit exec whoami             # → nt authority\system
+Conduit run --json "whoami"     # 传统 shell 路径，默认需人工确认
 ```
 
 ---
@@ -94,10 +94,10 @@ AI-Root run --json "whoami"     # 传统 shell 路径，默认需人工确认
 | 目标三元组 | `x86_64-pc-windows-msvc`（推荐）、`x86_64-pc-windows-gnu` |
 | Rust 版本 | stable，edition 2021 |
 | 构建 CI | GitHub Actions `windows-latest`，msvc 与 gnu 两个 job |
-| 产物 | 单一 `AI-Root.exe`，console 子系统，约 1.8 MB，静态链接 CRT |
+| 产物 | 单一 `Conduit.exe`，console 子系统，约 2.3 MB（gnu release，静态链接 CRT） |
 | 运行时依赖 | 无。不分发 DLL，不需要 .NET 或 VC++ 可再发行包 |
 
-纯终端程序，没有 GUI。`AI-Root gui` 会报错退出。查看运行情况用 `AI-Root tail` 或直接读 `exec.log`。
+纯终端程序，没有 GUI。`Conduit gui` 会报错退出。查看运行情况用 `Conduit tail` 或直接读 `exec.log`。
 
 ---
 
@@ -114,7 +114,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -PreflightOnly
 ```
 
-也可以手动分两步：`AI-Root.exe install`，然后 `AI-Root.exe start`（同样需要管理员）。
+也可以手动分两步：`Conduit.exe install`，然后 `Conduit.exe start`（同样需要管理员）。
 
 安装后自检如果报「数据目录 ACL 存在普通用户写权限」，先停用再排查，判定依据见  
 [docs/安全模型.md](docs/安全模型.md)。
@@ -123,49 +123,49 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Preflig
 
 | 项 | 路径 |
 | ------- | --------------------------------------------------------------------------- |
-| 服务二进制 | `%ProgramData%\AI-Root\AI-Root.exe` |
-| 全局包装器 | `C:\Windows\AI-Root.cmd` |
-| 管理员授权策略 | `%ProgramData%\AI-Root\policy.toml` |
-| 自动化规则目录 | `%ProgramData%\AI-Root\rules.d\*.toml` |
-| 秘密（令牌） | `%ProgramData%\AI-Root\secrets\token.txt` |
-| 审计日志 | `%ProgramData%\AI-Root\logs\exec.log` |
-| 实时事件流 | `%ProgramData%\AI-Root\logs\events.jsonl`（`AI-Root tail` 跟随） |
-| 运行状态 | `%ProgramData%\AI-Root\state\`（启用标志 / SID / 待确认请求 / 临时脚本） |
-| 用户偏好 | `%LOCALAPPDATA%\AI-Root\user.toml`（**只能收紧**，见 [docs/配置说明.md](docs/配置说明.md)） |
+| 服务二进制 | `%ProgramData%\Conduit\Conduit.exe` |
+| 全局包装器 | `C:\Windows\Conduit.cmd` |
+| 管理员授权策略 | `%ProgramData%\Conduit\policy.toml` |
+| 自动化规则目录 | `%ProgramData%\Conduit\rules.d\*.toml` |
+| 秘密（令牌） | `%ProgramData%\Conduit\secrets\token.txt` |
+| 审计日志 | `%ProgramData%\Conduit\logs\exec.log` |
+| 实时事件流 | `%ProgramData%\Conduit\logs\events.jsonl`（`Conduit tail` 跟随） |
+| 运行状态 | `%ProgramData%\Conduit\state\`（启用标志 / SID / 待确认请求 / 临时脚本） |
+| 用户偏好 | `%LOCALAPPDATA%\Conduit\user.toml`（**只能收紧**，见 [docs/配置说明.md](docs/配置说明.md)） |
 
 秘密、日志、状态从 v1.2 起分目录存放。旧版扁平布局会在 `install` 或服务启动时自动迁移，  
-也可以手动执行 `AI-Root config migrate`。迁移不能自动回滚，升级前先备份整个目录。
+也可以手动执行 `Conduit config migrate`。迁移不能自动回滚，升级前先备份整个目录。
 
 ### 命令一览
 
 ```text
-AI-Root install            注册为 LocalSystem 自启服务（管理员，仅首次）
-AI-Root uninstall          卸载服务（管理员；删程序与凭据，保留策略/规则/日志）
-AI-Root grant              对已存在的服务补发用户 STOP/START 授权（管理员；install 失败降级时用）
-AI-Root rotate-token       轮换共享令牌（写盘后服务端自动热加载，旧令牌立即失效）
-AI-Root start              启动服务（install 授权后非提权即可）
-AI-Root stop               停止服务（install 授权后非提权即可）
-AI-Root status             查询服务状态
-AI-Root update <新exe路径>  自主更新（需 Authenticode 签名 + 信任根，失败自动回滚）
-AI-Root exec <程序> [参数]  结构化执行，不经 shell（策略可精确授权，推荐主入口）
-AI-Root op <操作> [--target X]  结构化操作（query_system_info / query_service /
+Conduit install            注册为 LocalSystem 自启服务（管理员，仅首次）
+Conduit uninstall          卸载服务（管理员；删程序与凭据，保留策略/规则/日志）
+Conduit grant              对已存在的服务补发用户 STOP/START 授权（管理员；install 失败降级时用）
+Conduit rotate-token       轮换共享令牌（写盘后服务端自动热加载，旧令牌立即失效）
+Conduit start              启动服务（install 授权后非提权即可）
+Conduit stop               停止服务（install 授权后非提权即可）
+Conduit status             查询服务状态
+Conduit update <新exe路径>  自主更新（需 Authenticode 签名 + 信任根，失败自动回滚）
+Conduit exec <程序> [参数]  结构化执行，不经 shell（策略可精确授权，推荐主入口）
+Conduit op <操作> [--target X]  结构化操作（query_system_info / query_service /
                            restart_service / read_state_file）
-AI-Root run [选项] <命令>   传统 shell 执行（默认需人工确认）
-AI-Root pending            查看待确认请求
-AI-Root approve <id>       批准一条待确认请求（管理员）
-AI-Root deny <id>          拒绝一条待确认请求（管理员）
-AI-Root policy             查看当前授权策略与自动允许范围
-AI-Root config check       校验所有配置层（只读；有错退出码 1）
-AI-Root config show        显示合并后的生效配置（--json 供程序消费）
-AI-Root config path        打印各配置文件路径
-AI-Root config init        生成默认管理员策略（管理员，已存在则不覆盖）
-AI-Root config migrate     执行旧布局/旧格式迁移（管理员）
-AI-Root signature <exe>    查看 Authenticode 签名与信任状态
-AI-Root trust-publisher <exe>  把该证书加入 update 信任根（管理员）
-AI-Root server             前台运行管道服务（调试/隔离演练用）
-AI-Root tail [选项]        实时跟随 events.jsonl
-AI-Root --version          打印版本
-AI-Root -h                 命令行帮助
+Conduit run [选项] <命令>   传统 shell 执行（默认需人工确认）
+Conduit pending            查看待确认请求
+Conduit approve <id>       批准一条待确认请求（管理员）
+Conduit deny <id>          拒绝一条待确认请求（管理员）
+Conduit policy             查看当前授权策略与自动允许范围
+Conduit config check       校验所有配置层（只读；有错退出码 1）
+Conduit config show        显示合并后的生效配置（--json 供程序消费）
+Conduit config path        打印各配置文件路径
+Conduit config init        生成默认管理员策略（管理员，已存在则不覆盖）
+Conduit config migrate     执行旧布局/旧格式迁移（管理员）
+Conduit signature <exe>    查看 Authenticode 签名与信任状态
+Conduit trust-publisher <exe>  把该证书加入 update 信任根（管理员）
+Conduit server             前台运行管道服务（调试/隔离演练用）
+Conduit tail [选项]        实时跟随 events.jsonl
+Conduit --version          打印版本
+Conduit -h                 命令行帮助
 ```
 
 只有 `install` 这一次需要管理员。它除了注册服务，还会给当前用户 SID 追加服务的 `GRGX` 权限  
@@ -184,42 +184,42 @@ AI-Root -h                 命令行帮助
 
 ### 鉴权
 
-令牌位于 `%ProgramData%\AI-Root\secrets\token.txt`，当前用户可读，AI 进程以安装用户身份运行就能读到。  
+令牌位于 `%ProgramData%\Conduit\secrets\token.txt`，当前用户可读，AI 进程以安装用户身份运行就能读到。  
 每次请求在 `Request.token` 字段带上它，不匹配则拒绝执行。
 
 令牌只决定能不能发起请求。请求能否执行由[授权策略](docs/授权策略.md)判定：`Allow` 直接执行、  
-`Confirm` 等管理员批准、`Deny` 拒绝。内置保护项（修改 AI-Root 自身、间接执行宿主、不可逆磁盘操作、  
+`Confirm` 等管理员批准、`Deny` 拒绝。内置保护项（修改 Conduit 自身、间接执行宿主、不可逆磁盘操作、  
 关闭安全控制、创建管理员账户等）不受令牌影响，任何令牌都放不开。
 
 令牌本身仍是高权限凭据，不要写进日志、提交到仓库或外传。
 
 ### 调用形态
 
-**主入口是 `AI-Root exec`（结构化 argv，不经 shell）**，`AI-Root run` 用于必须使用  
+**主入口是 `Conduit exec`（结构化 argv，不经 shell）**，`Conduit run` 用于必须使用  
 cmd 语义的排障场景（默认需人工确认）。
 
 ```text
 # 结构化执行（推荐）：程序 + 参数以数组传给 CreateProcess
-AI-Root exec git status
-AI-Root exec --json cargo test --release
-AI-Root exec --cwd D:\project\app --timeout 300000 -- cargo build
-AI-Root exec -- ruff check .
+Conduit exec git status
+Conduit exec --json cargo test --release
+Conduit exec --cwd D:\project\app --timeout 300000 -- cargo build
+Conduit exec -- ruff check .
 
 # 结构化操作（不涉及命令字符串）
-AI-Root op query_system_info
-AI-Root op query_service --target Spooler
-AI-Root op restart_service --target Spooler     # 需在 approved_services 内，否则确认
-AI-Root op read_state_file --target policy.toml
+Conduit op query_system_info
+Conduit op query_service --target Spooler
+Conduit op restart_service --target Spooler     # 需在 approved_services 内，否则确认
+Conduit op read_state_file --target policy.toml
 
 # 传统 shell（`&`/`&&`/`|`/`()` 可用；默认需人工确认）
-AI-Root run "dir C:\Windows"
-AI-Root run --file C:\tmp\batch.cmd        # 多行脚本
-AI-Root run --json "whoami"
+Conduit run "dir C:\Windows"
+Conduit run --file C:\tmp\batch.cmd        # 多行脚本
+Conduit run --json "whoami"
 
 # 确认流程
-AI-Root pending                    # 查看待确认
-AI-Root approve <id>               # 管理员批准（在提权终端）
-AI-Root deny <id>
+Conduit pending                    # 查看待确认
+Conduit approve <id>               # 管理员批准（在提权终端）
+Conduit deny <id>
 ```
 
 `exec` / `op` / `run` 的退出码：
@@ -230,7 +230,7 @@ AI-Root deny <id>
 | `3` | 需要人工确认，响应含 `confirmation_id`，批准后重放同一条命令 |
 | `1` | 客户端或中继层错误（未安装、策略拒绝、连接失败等） |
 
-用 `subprocess` 把含换行符的命令字符串传给 `AI-Root run` 时，服务端按「命令含 `\n`」自动判定为  
+用 `subprocess` 把含换行符的命令字符串传给 `Conduit run` 时，服务端按「命令含 `\n`」自动判定为  
 脚本模式，不需要显式加 `--file` 或 `--stdin`。
 
 ### 命令语义
@@ -300,8 +300,8 @@ AI-Root deny <id>
 
 ### 实时事件流
 
-服务端在关键节点向 `%ProgramData%\AI-Root\logs\events.jsonl` 追加 JSONL，每行一个对象。  
-`AI-Root tail` 按字节偏移增量读取，文件超过 2MB 时改名为 `.1` 再重写。
+服务端在关键节点向 `%ProgramData%\Conduit\logs\events.jsonl` 追加 JSONL，每行一个对象。  
+`Conduit tail` 按字节偏移增量读取，文件超过 2MB 时改名为 `.1` 再重写。
 
 每次执行的完整轨迹是三条事件，用 `run_id` 串起来：
 
@@ -333,8 +333,8 @@ AI-Root deny <id>
 | 层 | 位置 | 谁能写 | 能做什么 |
 |---|---|---|---|
 | 代码默认 | 编译进 exe | 不可改 | 67 条规则：只读查询、开发工具链 argv |
-| 用户偏好 | `%LOCALAPPDATA%\AI-Root\user.toml` | 当前用户（含 Agent） | 收紧 `mode`、缩短确认有效期、设默认超时 |
-| 管理员策略 | `%ProgramData%\AI-Root\policy.toml` 和 `rules.d\*.toml` | 仅管理员 | 规则、服务白名单、update 信任根、模式 |
+| 用户偏好 | `%LOCALAPPDATA%\Conduit\user.toml` | 当前用户（含 Agent） | 收紧 `mode`、缩短确认有效期、设默认超时 |
+| 管理员策略 | `%ProgramData%\Conduit\policy.toml` 和 `rules.d\*.toml` | 仅管理员 | 规则、服务白名单、update 信任根、模式 |
 
 用户层不能放宽是个硬约束。Agent 以安装用户身份运行，可以写 `user.toml`；如果它能加规则，
 或者把 `strict` 改回 `autonomy`，这套授权就形同虚设。所以 `UserConfig` 里没有 `rules`、
@@ -346,9 +346,9 @@ AI-Root deny <id>
 否则删掉配置就等于放宽权限。用户配置损坏则忽略用户层，结果只会更严。
 
 ```powershell
-AI-Root config check      # 逐层校验；有错退出码 1
-AI-Root config show       # 合并后的生效值 + 每层来源说明
-AI-Root config path       # 各文件位置
+Conduit config check      # 逐层校验；有错退出码 1
+Conduit config show       # 合并后的生效值 + 每层来源说明
+Conduit config path       # 各文件位置
 ```
 
 格式是 TOML。策略在 `policy.toml`，规则拆在 `rules.d\*.toml` 里按文件名字典序合并。
@@ -363,7 +363,7 @@ AI-Root config path       # 各文件位置
 
 | 层 | 作用 | 失效后果 |
 |---|---|---|
-| 文件 ACL（`%ProgramData%\AI-Root\`） | 令牌保密，策略与二进制完整性 | 令牌泄漏后可发起任意请求 |
+| 文件 ACL（`%ProgramData%\Conduit\`） | 令牌保密，策略与二进制完整性 | 令牌泄漏后可发起任意请求 |
 | 授权策略（`policy.toml` 与内置保护） | 每个请求能做什么 | 只可能放行策略允许范围内的事 |
 
 只坏一层不会丢权限：ACL 破了还要有令牌才能进门，令牌到手了还要策略放行才能执行。
@@ -371,7 +371,7 @@ AI-Root config path       # 各文件位置
 ### 令牌与 ACL
 
 - 令牌只在安装时生成一次。目录 ACL 为 `SYSTEM(F) + Administrators(F) + 安装用户(R)`。
-- `AI-Root rotate-token` 写盘后服务端按 mtime 自动热加载，旧令牌立即失效。
+- `Conduit rotate-token` 写盘后服务端按 mtime 自动热加载，旧令牌立即失效。
 - 目录 ACL 校验失败则拒绝启动。服务启动时用 `GetNamedSecurityInfoW` 解析二进制 DACL，
   要求危险主体（Everyone、Users、Authenticated Users、INTERACTIVE 等）没有写权限，
   SYSTEM 有写权限，且没有残留的继承 ACE。任一条不满足就不进入主循环，并写
@@ -385,7 +385,7 @@ AI-Root config path       # 各文件位置
 内置保护(硬编码) → deny 规则 → approved_services → allow 规则 → confirm 规则 → 默认(confirm)
 ```
 
-- 内置保护不可覆盖，包括修改 AI-Root 自身、间接执行宿主（`cmd`、`powershell`、`mshta` 等）、
+- 内置保护不可覆盖，包括修改 Conduit 自身、间接执行宿主（`cmd`、`powershell`、`mshta` 等）、
   下载器、不可逆磁盘与引导操作、关闭安全控制、创建管理员账户、服务与计划任务持久化。
 - deny 优先于 allow。同时写了 allow 规则也拦得住。
 - 未知操作和未知字段一律拒绝。协议层用 `deny_unknown_fields`，op 取值是白名单枚举。
@@ -405,7 +405,7 @@ AI-Root config path       # 各文件位置
 
 ```text
 请求 → decision=confirm → 返回 request_id（退出码 3，不执行）
-管理员 → AI-Root approve <id>  （写 pending\<id>.approved，内容 = 参数哈希）
+管理员 → Conduit approve <id>  （写 pending\<id>.approved，内容 = 参数哈希）
 请求重放 → 哈希匹配 → 一次性消费 → 执行
 ```
 
@@ -431,7 +431,7 @@ AI-Root config path       # 各文件位置
 | 读超时 | 帧头帧体分离计时，并按 payload 放宽绝对上限，防 slow-loris |
 | 输出截断 | `stdout`、`stderr` 各 1MB，超出置 `truncated=true` |
 | UTF-8 安全截断 | 审计预览用 `truncate_utf8`，不会在字符中间切断 |
-| 私有临时目录 | 脚本模式写 `%ProgramData%\AI-Root\tmp\`，ACL 保护，加密随机名，`create_new` 独占创建 |
+| 私有临时目录 | 脚本模式写 `%ProgramData%\Conduit\tmp\`，ACL 保护，加密随机名，`create_new` 独占创建 |
 | 审计脱敏 | `--password=`、`-p`、`API_KEY=` 等参数在日志里替换为 `***` |
 
 ---
@@ -491,7 +491,7 @@ scripts\dev.ps1 -Action install    # 安装（UAC 一次），装完自动验证
 ```
 
 安装后自检包括：服务状态、`config check`、数据目录 ACL 提示，以及一次  
-`AI-Root exec whoami` 冒烟（应返回 `nt authority\system`）。
+`Conduit exec whoami` 冒烟（应返回 `nt authority\system`）。
 
 ### 日常更新
 
@@ -517,16 +517,16 @@ scripts\dev.ps1 -Action install -Force
 | 服务已安装，要换版本 | 必须显式 `-Update` 或 `-Force` |
 | 本地未签名二进制 | `install` 警告后继续（本地开发必须允许）；`-StrictSignature` 则拒绝 |
 | 未签名包 + `-Update` | 预检阶段就拒绝，并提示改用 `-Force` |
-| 卸载 | 默认把 `policy.toml` / `rules.d` / `logs` / `user.toml` 备份到 `%ProgramData%\AI-Root-backup-<时间戳>` |
+| 卸载 | 默认把 `policy.toml` / `rules.d` / `logs` / `user.toml` 备份到 `%ProgramData%\Conduit-backup-<时间戳>` |
 | 重复卸载 | 未安装时提示「无需卸载」，退出 0 |
 | `-Purge` | 才删除配置、规则、日志与用户偏好，且默认先备份 |
-| 仓库路径含中文 | 自动把 `CARGO_TARGET_DIR` 切到 `%LOCALAPPDATA%\AI-Root\build-target` |
+| 仓库路径含中文 | 自动把 `CARGO_TARGET_DIR` 切到 `%LOCALAPPDATA%\Conduit\build-target` |
 
 `uninstall` 的删除边界（与 `src/service.rs::uninstall` 一致）：
 
 | 删除 | 保留 |
 | ------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| 服务注册、`AI-Root.exe`(.old/.new)、`state\tmp`、`state\pending`、`state\enabled.flag`、`secrets\token.txt`、`state\sid.txt`、`C:\Windows\AI-Root.cmd` | `policy.toml`、`rules.d\`、`logs\`、`state\policy.initialized`、`%LOCALAPPDATA%\AI-Root\user.toml` |
+| 服务注册、`Conduit.exe`(.old/.new)、`state\tmp`、`state\pending`、`state\enabled.flag`、`secrets\token.txt`、`state\sid.txt`、`C:\Windows\Conduit.cmd` | `policy.toml`、`rules.d\`、`logs\`、`state\policy.initialized`、`%LOCALAPPDATA%\Conduit\user.toml` |
 
 脚本只负责编排，不绕过任何安全机制：不关闭 Defender，不改安全策略，不跳过 `update`
 的签名校验，也不替用户确认 UAC。
@@ -557,7 +557,7 @@ export MINGW_BINUTILS_BIN=/c/msys64/mingw64/bin   # 指向含 as.exe 的目录
 bash build.sh
 ```
 
-产物：`<仓库>\target\<target>\release\AI-Root.exe`。
+产物：`<仓库>\target\<target>\release\Conduit.exe`。
 
 ### 设计取舍
 
@@ -583,7 +583,7 @@ bash build.sh
 
 | job | toolchain | 内容 |
 | ------------ | ------------------------ | ---------------------------------------------------------------------------- |
-| `build-msvc` | `x86_64-pc-windows-msvc` | `build.ps1` 构建 → `cargo test` → 打包上传 `AI-Root-windows-x64` 工件（打印 exe SHA256） |
+| `build-msvc` | `x86_64-pc-windows-msvc` | `build.ps1` 构建 → `cargo test` → 打包上传 `Conduit-windows-x64` 工件（打印 exe SHA256） |
 | `build-gnu` | `x86_64-pc-windows-gnu` | 经 `msys2/setup-msys2` 装完整 binutils → `bash build.sh` → `cargo test` |
 
 两个 job 都需要。开发者本机是 gnu-only，msvc job 覆盖不到 gnu 路径，反过来 gnu job 也
@@ -598,17 +598,17 @@ bash build.sh
 cargo test --release --target x86_64-pc-windows-gnu
 ```
 
-共 177 个测试：
+共 204 个测试：
 
 | 模块 | 数量 | 覆盖内容 |
 |---|---|---|
-| `policy` | 29 | 三级判定、内置保护不可被策略覆盖、deny 优先、路径根约束、降级模式 |
-| `exec` | 20 | cmd 元字符转义、argv 直调不经 shell、UTF-8 安全截断、超时终止进程树 |
-| `config` | 23 | 三层合并优先级、用户层只能收紧、坏配置不放宽、布局迁移、TOML 严格字段 |
-| `common` | 13 | ACL 硬化与幂等、不把 SYSTEM 降级为只读、子目录递归硬化、二进制 DACL 校验、日志脱敏 |
-| `consent` | 11 | 批准内容绑定参数哈希、一次性消费、TTL 过期 |
+| `policy` | 44 | 三级判定、内置保护不可被策略覆盖、deny 优先、路径根约束、降级模式 |
+| `exec` | 26 | cmd 元字符转义、argv 直调不经 shell、UTF-8 安全截断、超时终止进程树 |
+| `config` | 25 | 三层合并优先级、用户层只能收紧、坏配置不放宽、布局迁移、TOML 严格字段 |
+| `common` | 15 | ACL 硬化与幂等、不把 SYSTEM 降级为只读、子目录递归硬化、二进制 DACL 校验、日志脱敏 |
+| `consent` | 13 | 批准内容绑定参数哈希、一次性消费、TTL 过期 |
 | `protocol` | 39 | `validate_request` 全字段边界、帧编解码、真实命名管道读写、未知字段拒绝 |
-| `server` | 31 | 恒定时间令牌比较、失败熔断与 SID 封禁、`handle_client` 端到端、确认重放 |
+| `server` | 32 | 恒定时间令牌比较、失败熔断与 SID 封禁、`handle_client` 端到端、确认重放 |
 | `signature` | 6 | WinVerifyTrust 调用、发布者指纹白名单、空信任根不接受任何签名 |
 | `service` | 4 | PE 架构识别、版本号解析与降级判断 |
 
@@ -633,28 +633,28 @@ cargo test --release --target x86_64-pc-windows-gnu
 
 | 变量 | 默认 | 作用 | 阶段 |
 |---|---|---|---|
-| `AIROOT_DATA_DIR` | `%ProgramData%\AI-Root` | 覆盖数据目录 | 运行期、安装期 |
-| `AIROOT_USER_DIR` | `%LOCALAPPDATA%\AI-Root` | 覆盖用户配置目录 | 运行期 |
-| `AIROOT_PIPE_NAME` | `\\.\pipe\AI-Root` | 覆盖管道名 | 运行期 |
-| `AIROOT_RUST_ROOT` | 自动探测 | rust 根目录（含 `cargo/`、`rustup/`） | 构建期 |
-| `AIROOT_TARGET` | `x86_64-pc-windows-gnu` | 目标三元组 | 构建期 |
+| `CONDUIT_DATA_DIR` | `%ProgramData%\Conduit` | 覆盖数据目录 | 运行期、安装期 |
+| `CONDUIT_USER_DIR` | `%LOCALAPPDATA%\Conduit` | 覆盖用户配置目录 | 运行期 |
+| `CONDUIT_PIPE_NAME` | `\\.\pipe\Conduit` | 覆盖管道名 | 运行期 |
+| `CONDUIT_RUST_ROOT` | 自动探测 | rust 根目录（含 `cargo/`、`rustup/`） | 构建期 |
+| `CONDUIT_TARGET` | `x86_64-pc-windows-gnu` | 目标三元组 | 构建期 |
 | `MINGW_BINUTILS_BIN` | 自动探测 | MinGW binutils 的 `bin` 目录，仅 gnu 目标需要 | 构建期 |
 | `CARGO_TARGET_DIR` | `<仓库>/target` | 产物目录 | 构建期 |
 
-`AIROOT_DATA_DIR` 和 `AIROOT_PIPE_NAME` 用来起一个与生产完全隔离的实例，做演练或排障。
+`CONDUIT_DATA_DIR` 和 `CONDUIT_PIPE_NAME` 用来起一个与生产完全隔离的实例，做演练或排障。
 `install` 注册的服务固定使用默认数据目录和管道名，这两个变量只对前台 `server` 模式和
 多实例有效。
 
 ```powershell
 # 终端 A：起隔离实例（前台，Ctrl+C 退出）
-$env:AIROOT_DATA_DIR = "C:\temp\airoot-demo"
-$env:AIROOT_PIPE_NAME = "\\.\pipe\AI-Root-demo"
-AI-Root.exe server
+$env:CONDUIT_DATA_DIR = "C:\temp\conduit-demo"
+$env:CONDUIT_PIPE_NAME = "\\.\pipe\Conduit-demo"
+Conduit.exe server
 
 # 终端 B：连这个实例
-$env:AIROOT_DATA_DIR = "C:\temp\airoot-demo"
-$env:AIROOT_PIPE_NAME = "\\.\pipe\AI-Root-demo"
-AI-Root.exe exec whoami
+$env:CONDUIT_DATA_DIR = "C:\temp\conduit-demo"
+$env:CONDUIT_PIPE_NAME = "\\.\pipe\Conduit-demo"
+Conduit.exe exec whoami
 ```
 
 ---
@@ -662,7 +662,7 @@ AI-Root.exe exec whoami
 ## 项目结构
 
 ```text
-AI-Root/
+Conduit/
 ├── src/
 │   ├── main.rs          # CLI 入口与子命令分发
 │   ├── config.rs        # 配置三层加载/合并/迁移/校验
@@ -730,11 +730,11 @@ AI-Root/
 
 ## 免责声明
 
-AI-Root 以 `LocalSystem` 身份执行被策略允许的命令。令牌是进入这道门的凭据，拿到令牌可以发起
+Conduit 以 `LocalSystem` 身份执行被策略允许的命令。令牌是进入这道门的凭据，拿到令牌可以发起
 任意请求，但能否执行仍由服务端策略判定；内置保护项不受令牌影响。
 
 请只在自有且受控的主机上使用，并保证：
 
 - 令牌不提交到仓库、不写入日志、不经不安全通道传输；
 - 数据目录 ACL 维持 `SYSTEM(F) + Administrators(F) + 安装用户(R)`，安装脚本会自检；
-- 定期执行 `AI-Root rotate-token` 轮换令牌。
+- 定期执行 `Conduit rotate-token` 轮换令牌。

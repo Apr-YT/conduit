@@ -1,6 +1,6 @@
 # 开发工具链自动允许（示例）
 #
-# 位置：%ProgramData%\AI-Root\rules.d\10-dev-tools.toml
+# 位置：%ProgramData%\Conduit\rules.d\10-dev-tools.toml
 # 加载顺序：按文件名字典序（10-… → 20-… → 90-…），便于人为控制优先级语义
 # 规则 id 全局唯一（跨文件重复 → 整个策略降级为「只读」）
 #

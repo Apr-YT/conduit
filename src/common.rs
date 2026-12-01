@@ -1,7 +1,7 @@
 //! 公共常量、路径、令牌管理与 ACL 设置
 //!
 //! 安全模型：
-//! - 共享令牌（token）仅在安装时生成一次，落盘于 `C:\ProgramData\AI-Root\token.txt`
+//! - 共享令牌（token）仅在安装时生成一次，落盘于 `C:\ProgramData\Conduit\token.txt`
 //! - 该目录 ACL 设为「仅 SYSTEM 完全控制 + 当前用户只读」，其余账户不可访问
 //! - 命名管道本身也通过 SDDL 限制连接方（见 server.rs）
 //! - 客户端必须以正确令牌鉴权，否则服务端拒绝执行
@@ -26,7 +26,7 @@ use crate::winapi_raw;
 /// 边界：建议 >= 1000（防慢网误杀），<= 60000（防线程长期占用）。
 pub const PIPE_READ_TIMEOUT_MS: u64 = 10_000;
 
-/// 命令默认执行超时（毫秒）。`AI-Root run` 未传 `--timeout` 时采用。
+/// 命令默认执行超时（毫秒）。`Conduit run` 未传 `--timeout` 时采用。
 /// 来源：经验值；覆盖绝大多数系统命令。服务端会钳制到 [0, MAX_COMMAND_TIMEOUT_MS]。
 /// 边界：建议 >= 1000。
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 60_000;
@@ -73,13 +73,13 @@ pub const FRAME_MAX_SIZE: usize = 16 * 1024 * 1024;
 /// 边界：建议 >= 64KB 且 <= FRAME_MAX_SIZE（须能完整回传）。
 pub const OUTPUT_LIMIT: usize = 1024 * 1024;
 
-/// 命名管道名称（Windows 格式：\\.\pipe\AI-Root）
-pub const PIPE_NAME: &str = "\\\\.\\pipe\\AI-Root";
+/// 命名管道名称（Windows 格式：\\.\pipe\Conduit）
+pub const PIPE_NAME: &str = "\\\\.\\pipe\\Conduit";
 
-/// 实际使用的管道名：默认 PIPE_NAME；可用 AIROOT_PIPE_NAME 环境变量覆盖
+/// 实际使用的管道名：默认 PIPE_NAME；可用 CONDUIT_PIPE_NAME 环境变量覆盖
 /// （集成测试隔离用，避免与生产服务争用同名管道导致串扰）。
 pub fn pipe_name() -> String {
-    if let Ok(n) = std::env::var("AIROOT_PIPE_NAME") {
+    if let Ok(n) = std::env::var("CONDUIT_PIPE_NAME") {
         if !n.trim().is_empty() {
             return n;
         }
@@ -88,11 +88,11 @@ pub fn pipe_name() -> String {
 }
 
 /// 服务名（需与 service_dispatcher 注册名一致）
-pub const SERVICE_NAME: &str = "AI-Root";
+pub const SERVICE_NAME: &str = "Conduit";
 
-/// 机器级数据目录：默认 `%ProgramData%\AI-Root`
+/// 机器级数据目录：默认 `%ProgramData%\Conduit`
 ///
-/// 可用 `AIROOT_DATA_DIR` 覆盖 —— **仅用于集成测试/多实例隔离**，不是给最终用户调的参数
+/// 可用 `CONDUIT_DATA_DIR` 覆盖 —— **仅用于集成测试/多实例隔离**，不是给最终用户调的参数
 /// （能改数据目录等于能把令牌指到任意位置）。路径布局见 `config.rs`。
 pub fn data_dir() -> PathBuf {
     crate::config::machine_dir()
@@ -207,12 +207,12 @@ static LOGGER: OnceLock<Option<Logger>> = OnceLock::new();
 ///
 /// ⚠ 测试构建下固定指向 `%TEMP%iroot-test-logs`：
 /// 单元/端到端测试会真实执行命令并记录事件，若直接写 `data_dir()`（默认
-/// `%ProgramData%\AI-Root`），跑一次 `cargo test` 就会在**用户机器**上凭空造出一个
+/// `%ProgramData%\Conduit`），跑一次 `cargo test` 就会在**用户机器**上凭空造出一个
 /// 未加固 ACL 的目录 —— 既污染环境，也会让人误以为「服务装过」。
 fn logs_dir() -> PathBuf {
     #[cfg(test)]
     {
-        std::env::temp_dir().join("airoot-test-logs")
+        std::env::temp_dir().join("CONDUIT-test-logs")
     }
     #[cfg(not(test))]
     {
@@ -291,7 +291,7 @@ fn append_with_rotate(path: PathBuf, data: &[u8]) {
 }
 
 /// 从 offset 字节处读取 events.jsonl 新增行，返回（新增行, 新的文件长度）。
-/// `AI-Root tail` 每 500ms 调用一次实现增量实时跟随；offset 越界/文件被截断时安全回退。
+/// `Conduit tail` 每 500ms 调用一次实现增量实时跟随；offset 越界/文件被截断时安全回退。
 pub fn read_events_since(offset: u64) -> (Vec<String>, u64) {
     use std::io::{Read, Seek, SeekFrom};
     let path = events_path();
@@ -323,7 +323,7 @@ pub fn enabled_flag_path() -> PathBuf {
 }
 
 /// 进程内令牌缓存：懒加载 + 每次请求比对 token.txt 的 mtime，文件变化即重读。
-/// 这样 `AI-Root rotate-token`（管理员写盘）后，服务端无需重启即可热加载新令牌。
+/// 这样 `Conduit rotate-token`（管理员写盘）后，服务端无需重启即可热加载新令牌。
 /// 键为 `(文件mtime, 令牌)`；mtime 读取失败时视为 None（每次请求都重读，兜底正确性）。
 static TOKEN_CACHE: Mutex<Option<(Option<SystemTime>, String)>> = Mutex::new(None);
 
@@ -441,14 +441,14 @@ pub fn save_user_sid(sid: &str) -> io::Result<()> {
 ///
 /// ⚠ 交互用户（IU）**不能**再拿 `FA`。`FA` 含 `FILE_CREATE_PIPE_INSTANCE`
 /// （管道对象上就是访问位 0x0004），于是任意登录用户都能建一个同名
-/// `\\.\pipe\AI-Root` 实例等着客户端连上来 —— 客户端 `CreateFileW` 会连到空闲实例，
+/// `\\.\pipe\Conduit` 实例等着客户端连上来 —— 客户端 `CreateFileW` 会连到空闲实例，
 /// 明文令牌帧就落到攻击者手里，等于本地普通用户提权到 SYSTEM。
 /// 这里给的是「读 + 写」精确掩码 `0x12019B`
 /// （SYNCHRONIZE | READ_CONTROL | FILE_READ/WRITE_DATA | FILE_READ/WRITE_EA |
 ///   FILE_READ/WRITE_ATTRIBUTES），不含 0x0004，客户端读写管道够用。
 ///
 /// 未在真实「服务 + 普通用户」环境验证过：改动后须在测试机确认
-/// `AI-Root run whoami` 仍能连通（安装用户身份），再确认另一个普通用户创建
+/// `Conduit run whoami` 仍能连通（安装用户身份），再确认另一个普通用户创建
 /// 同名管道实例被拒绝。
 pub fn pipe_sddl() -> String {
     let mut s = String::from("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019b;;;IU)");
@@ -518,7 +518,7 @@ pub fn set_dir_acl(dir: &std::path::Path) -> Result<(), AclError> {
 /// 递归硬化深度。
 ///
 /// 当前布局为 `machine\{secrets,logs,state\{tmp,pending},rules.d}`，2 层足够。
-/// 不做无界递归：`AIROOT_DATA_DIR` 可以把数据目录指向任意位置，
+/// 不做无界递归：`CONDUIT_DATA_DIR` 可以把数据目录指向任意位置，
 /// 无界遍历会拖慢服务启动。
 const ACL_HARDEN_DEPTH: u8 = 2;
 
@@ -529,7 +529,7 @@ const ACL_HARDEN_DEPTH: u8 = 2;
 /// `icacls /inheritance:r` **只作用于指定目录，不递归子目录**。
 ///
 /// 而 `ensure_token` 的顺序是 `create_dir_all(secrets)` → `set_dir_acl(数据目录)`。
-/// 创建 `secrets` 时父目录 `%ProgramData%\AI-Root` 还是从 `ProgramData` 继承来的
+/// 创建 `secrets` 时父目录 `%ProgramData%\Conduit` 还是从 `ProgramData` 继承来的
 /// 弱 DACL，于是 `secrets` 把 3 条 ACE（含 Users 可写）**固化**成自己的继承 ACE。
 /// 之后对父目录执行 `/inheritance:r` 并不会清除子目录里已经固化的那些 ACE，
 /// 紧接着 `verify_dir_acl(secrets)` 报
@@ -1071,7 +1071,7 @@ pub fn is_enabled() -> bool {
 /// 服务启动路径专用：补齐数据目录 ACL，但**不触碰** enabled.flag。
 ///
 /// 用 `set_enabled(true)` 代替本函数会让服务每次重启都把启用标志重建一次 ——
-/// 而 `AI-Root disable` 的语义就是删掉这个标志。结果：disable 只是一个「直到下次
+/// 而 `Conduit disable` 的语义就是删掉这个标志。结果：disable 只是一个「直到下次
 /// 重启」的临时状态，kill switch 不构成安全控制。启用状态的存废只由安装与
 /// 管理命令决定，服务只负责维持现状。
 pub fn ensure_service_acl() -> Result<(), AclError> {
@@ -1104,7 +1104,7 @@ pub fn set_enabled(enabled: bool) -> Result<(), AclError> {
 /// 审计脱敏：遮蔽命令行里常见的凭据参数。
 ///
 /// 任务书 §8.2 要求「对可能包含秘密的命令参数进行脱敏」。审计日志是长期保留的，
-/// 一条 `AI-Root run "mysql -u root -p Secret123"` 若不脱敏，等于把密码写进
+/// 一条 `Conduit run "mysql -u root -p Secret123"` 若不脱敏，等于把密码写进
 /// 永久记录里。这里只做**保守遮蔽**（宁可多遮几个词，也不要漏）：
 /// - `key=value` 形式：键名命中敏感词 → 值替换为 `***`
 /// - 独立敏感开关（`-p` / `--password`）：其后的 token 替换为 `***`
@@ -1271,7 +1271,7 @@ mod tests {
     #[test]
     fn set_dir_acl_strips_inherited_users_write() {
         // 唯一测试目录（pid + 测试名，避免并行冲突）
-        let base = std::env::temp_dir().join(format!("airoot-acl-test-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("CONDUIT-acl-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let child = base.join("data");
         std::fs::create_dir_all(&child).expect("创建测试目录失败");
@@ -1361,7 +1361,7 @@ mod tests {
     /// 多用户机器上，其他交互登录用户因此也能读到 token.txt。
     #[test]
     fn set_dir_acl_strips_stale_interactive_ace() {
-        let base = std::env::temp_dir().join(format!("airoot-acl-stale-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("CONDUIT-acl-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("创建测试目录失败");
 
@@ -1394,7 +1394,7 @@ mod tests {
     /// 子目录硬化的回归测试
     #[test]
     fn set_dir_acl_hardens_preexisting_subdirs() {
-        let base = std::env::temp_dir().join(format!("airoot-acl-tree-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("CONDUIT-acl-tree-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("创建测试根失败");
 
@@ -1423,7 +1423,7 @@ mod tests {
     /// `set_dir_acl` 必须幂等：重复调用不产生重复 ACE（防止服务反复启动时 ACE 膨胀）。
     #[test]
     fn set_dir_acl_is_idempotent() {
-        let base = std::env::temp_dir().join(format!("airoot-acl-idem-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("CONDUIT-acl-idem-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("创建测试目录失败");
 
@@ -1498,7 +1498,7 @@ mod tests {
 
         // ── ② 集成级：sid.txt 被污染成 SYSTEM 时，ACL 仍须保住 SYSTEM:(F) ──
         // 直接对 scratch 目录调用底层 grant，避免触碰真实 data_dir()。
-        let base = std::env::temp_dir().join(format!("airoot-acl-sys-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("CONDUIT-acl-sys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("创建测试目录失败");
         let dir_str = base.to_string_lossy().to_string();
@@ -1606,7 +1606,7 @@ mod tests {
     /// 正确配置后，校验必须通过 —— 证明校验器不是「一律报错」。
     #[test]
     fn verify_dir_acl_accepts_hardened_dir() {
-        let base = std::env::temp_dir().join(format!("airoot-verify-ok-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("CONDUIT-verify-ok-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("创建测试目录失败");
 
@@ -1620,7 +1620,7 @@ mod tests {
     /// 变异验证：把 dangerous_write_sid 里的 S-1-1-0 去掉，本测试会 FAILED。
     #[test]
     fn verify_dir_acl_rejects_everyone_write() {
-        let base = std::env::temp_dir().join(format!("airoot-verify-ev-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("CONDUIT-verify-ev-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("创建测试目录失败");
         set_dir_acl(&base).expect("先硬化");
@@ -1648,7 +1648,7 @@ mod tests {
     /// 残留继承 ACE 时校验必须失败（说明 /inheritance:r 没生效）。
     #[test]
     fn verify_dir_acl_detects_inherited_aces() {
-        let base = std::env::temp_dir().join(format!("airoot-verify-inh-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("CONDUIT-verify-inh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let child = base.join("data");
         std::fs::create_dir_all(&child).expect("创建测试目录失败");
@@ -1677,7 +1677,7 @@ mod tests {
     #[test]
     fn set_dir_acl_errors_on_missing_dir() {
         let missing = std::env::temp_dir().join(format!(
-            "airoot-missing-{}-{}",
+            "CONDUIT-missing-{}-{}",
             std::process::id(),
             "nope"
         ));
@@ -1689,7 +1689,7 @@ mod tests {
     /// `ensure_token` 在令牌已存在但目录权限不安全时必须报错（V-16 回归）。
     #[test]
     fn ensure_token_refuses_when_dir_is_writable_by_everyone() {
-        let dir = std::env::temp_dir().join(format!("airoot-tok-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("CONDUIT-tok-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建测试目录失败");
         std::fs::write(dir.join("token.txt"), "a".repeat(64)).expect("写令牌失败");
@@ -1702,12 +1702,12 @@ mod tests {
             .expect("icacls 执行失败");
         assert!(g.status.success());
 
-        // 通过 AIROOT_DATA_DIR 让 data_dir() 指向该目录
+        // 通过 CONDUIT_DATA_DIR 让 data_dir() 指向该目录
         // ⚠ 进程级环境变量会影响其它并行测试，故用全局锁串行化
         static TOK_LOCK: Mutex<()> = Mutex::new(());
         let _g2 = TOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var("AIROOT_DATA_DIR").ok();
-        std::env::set_var("AIROOT_DATA_DIR", &dir);
+        let prev = std::env::var("CONDUIT_DATA_DIR").ok();
+        std::env::set_var("CONDUIT_DATA_DIR", &dir);
 
         let r = ensure_token();
         assert!(
@@ -1716,8 +1716,8 @@ mod tests {
         );
 
         match prev {
-            Some(v) => std::env::set_var("AIROOT_DATA_DIR", v),
-            None => std::env::remove_var("AIROOT_DATA_DIR"),
+            Some(v) => std::env::set_var("CONDUIT_DATA_DIR", v),
+            None => std::env::remove_var("CONDUIT_DATA_DIR"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

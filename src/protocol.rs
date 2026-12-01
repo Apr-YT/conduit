@@ -46,6 +46,13 @@ pub struct Request {
     /// 可选超时（毫秒），默认 60000
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// 后台执行：立即返回 job id，输出落盘，便于跑超过 10 分钟上限的任务
+    #[serde(default)]
+    pub background: bool,
+    /// 以调用方（发起请求的普通用户）身份执行，而不是服务的 SYSTEM 身份。
+    /// WSL、用户级配置、依赖用户 profile 的程序需要这个。
+    #[serde(default)]
+    pub as_user: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -87,9 +94,12 @@ pub struct Response {
     /// 判定原因（人可读）
     #[serde(default)]
     pub reason: Option<String>,
-    /// 若走了确认流程，返回请求 ID（供 `AI-Root approve <rid>` 使用）
+    /// 若走了确认流程，返回请求 ID（供 `Conduit approve <rid>` 使用）
     #[serde(default)]
     pub confirmation_id: Option<String>,
+    /// 后台模式返回的作业 ID（配合 `Conduit job <id>` 查状态与输出）
+    #[serde(default)]
+    pub job_id: Option<String>,
 }
 
 /// 验证请求数据的完整性（服务端 handle_client 调用，故为 pub）
@@ -161,6 +171,7 @@ pub fn validate_request(req: &Request) -> Result<(), String> {
             "read_state_file",
             "install_package",
             "update_self",
+            "policy_edit",
             "run_argv",
             "run_shell",
         ];
@@ -433,6 +444,7 @@ pub fn err_response(msg: &str) -> Response {
         rule_id: None,
         reason: None,
         confirmation_id: None,
+        job_id: None,
     }
 }
 
@@ -451,6 +463,8 @@ mod tests {
             target: None,
             cwd: None,
             timeout_ms: None,
+            background: false,
+            as_user: false,
         }
     }
 
@@ -465,6 +479,8 @@ mod tests {
             target: None,
             cwd: None,
             timeout_ms: None,
+            background: false,
+            as_user: false,
         }
     }
 
@@ -746,7 +762,7 @@ mod tests {
         use std::io::Read;
 
         let mut path = std::env::temp_dir();
-        path.push(format!("airoot_frame_test_{}.bin", std::process::id()));
+        path.push(format!("CONDUIT_frame_test_{}.bin", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         let data = b"hello";
@@ -772,7 +788,7 @@ mod tests {
         for payload in [vec![], vec![1u8, 2, 3, 4], vec![0xABu8; 10_000]] {
             let mut path = std::env::temp_dir();
             path.push(format!(
-                "airoot_frame_rt_{}_{}.bin",
+                "CONDUIT_frame_rt_{}_{}.bin",
                 std::process::id(),
                 payload.len()
             ));
@@ -801,7 +817,7 @@ mod tests {
         // write_frame 末尾必须 flush：否则管道上可能出现「前一条响应滞留」，
         // 客户端会读到旧帧。此处用文件验证数据已落盘可读。
         let mut path = std::env::temp_dir();
-        path.push(format!("airoot_frame_flush_{}.bin", std::process::id()));
+        path.push(format!("CONDUIT_frame_flush_{}.bin", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         let f = File::create(&path).unwrap();
@@ -847,7 +863,7 @@ mod tests {
         use std::sync::mpsc;
 
         // 用 pid + tag 保证并行测试间管道名唯一
-        let name = format!(r"\\.\pipe\airoot-test-{}-{}", std::process::id(), tag);
+        let name = format!(r"\\.\pipe\CONDUIT-test-{}-{}", std::process::id(), tag);
         let wide = common::to_wide(&name);
         let (tx, rx) = mpsc::channel::<bool>();
 

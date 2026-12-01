@@ -1,11 +1,11 @@
-﻿# scripts/install.ps1 —— 安全安装 / 更新 AI-Root 服务
+﻿# scripts/install.ps1 —— 安全安装 / 更新 Conduit 服务
 #
 # 用法:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 #   ... -File scripts\install.ps1 -PreflightOnly     # 只检查环境与签名，不安装（不需要管理员）
 #   ... -File scripts\install.ps1 -Update            # 已安装时走签名更新（保留现有配置）
 #   ... -File scripts\install.ps1 -Force             # 已安装时卸载后重装（配置与日志保留）
-#   ... -File scripts\install.ps1 -Exe D:\x\AI-Root.exe
+#   ... -File scripts\install.ps1 -Exe D:\x\Conduit.exe
 #
 # 幂等性:
 #   服务已存在时，默认**不**重装，只打印当前状态并退出 0。
@@ -21,7 +21,7 @@
 param(
     [string]$Exe = "",
 
-    # 已安装时执行签名更新（走 AI-Root update，失败自动回滚）
+    # 已安装时执行签名更新（走 Conduit update，失败自动回滚）
     [switch]$Update,
 
     # 已安装时卸载后重装（先 uninstall 再 install；策略/规则/日志会保留）
@@ -50,16 +50,16 @@ $repoRoot = Get-RepoRoot
 # ------------------------------------------------------------
 # 1. 定位二进制
 # ------------------------------------------------------------
-$found = Find-AiRootExe -RepoRoot $repoRoot -Explicit $Exe
+$found = Find-ConduitExe -RepoRoot $repoRoot -Explicit $Exe
 if (-not $found.Path) {
-    Write-Bad "找不到 AI-Root.exe: $($found.Source)"
+    Write-Bad "找不到 Conduit.exe: $($found.Source)"
     Write-Info "先编译: scripts\build.ps1"
     exit 1
 }
 $exePath = $found.Path
 
 Write-Host ""
-Write-Host "=== AI-Root 安装检查 ===" -ForegroundColor Cyan
+Write-Host "=== Conduit 安装检查 ===" -ForegroundColor Cyan
 Write-Host "  二进制: $exePath" -ForegroundColor Gray
 Write-Host "  来源  : $($found.Source)" -ForegroundColor DarkGray
 
@@ -71,7 +71,7 @@ $sha = (Get-FileHash $exePath -Algorithm SHA256).Hash
 Write-Host ("  大小  : {0:N1} MB" -f ($item.Length / 1MB)) -ForegroundColor Gray
 Write-Host "  SHA256: $sha" -ForegroundColor Gray
 
-$ver = Invoke-AiRoot -Exe $exePath -Arguments @("--version")
+$ver = Invoke-Conduit -Exe $exePath -Arguments @("--version")
 if ($ver.ExitCode -eq 0) {
     Write-Ok "可执行文件可运行: $(($ver.Output -split "`r?`n")[0])"
 } else {
@@ -80,7 +80,7 @@ if ($ver.ExitCode -eq 0) {
 }
 
 # 架构一致性：服务与安装程序必须同为 x64（或同为 ARM64）。
-# 这里只做冒烟提示，真正的强校验在 AI-Root update 内部（PE Machine 比对）。
+# 这里只做冒烟提示，真正的强校验在 Conduit update 内部（PE Machine 比对）。
 $vi = (Get-Item $exePath).VersionInfo
 if ($vi.FileVersion -or $vi.ProductName) {
     Write-Info "文件版本: $($vi.FileVersion)  产品: $($vi.ProductName)"
@@ -123,9 +123,9 @@ if ($isSigned) {
 # ------------------------------------------------------------
 # 4. 服务状态（幂等判断）
 # ------------------------------------------------------------
-$dataDir = Join-Path $env:ProgramData "AI-Root"
-$installedExe = Join-Path $dataDir "AI-Root.exe"
-$svc = Get-AiRootServiceState
+$dataDir = Join-Path $env:ProgramData "Conduit"
+$installedExe = Join-Path $dataDir "Conduit.exe"
+$svc = Get-ConduitServiceState
 if ($svc.Exists) {
     Write-Ok "服务已存在，当前状态: $($svc.State)"
 } else {
@@ -150,7 +150,7 @@ if ($PreflightOnly) {
     if ($Update -and -not $isSigned) {
         Write-Bad "-Update 要求 Authenticode 嵌入签名，当前二进制未通过校验，update 一定会被拒绝。"
         Write-Info "改用: scripts\install.ps1 -Force（重装，保留策略与日志）"
-        Write-Info "或先签名并用 AI-Root trust-publisher 建立信任根。"
+        Write-Info "或先签名并用 Conduit trust-publisher 建立信任根。"
         exit 1
     }
     Write-Host ""
@@ -210,14 +210,14 @@ function Install-Service {
     Write-Host ""
     Write-Host "=== 注册 LocalSystem 服务 ===" -ForegroundColor Cyan
 
-    $result = Invoke-AiRoot -Exe $exePath -Arguments @("install")
+    $result = Invoke-Conduit -Exe $exePath -Arguments @("install")
 
     # 卸载是异步的：SCM 标记删除后进程仍在退出，同名服务可能还处于 delete-pending，
     # 此时 create_service 会报「已存在」。等 2s 重试一次即可。
     if ($result.ExitCode -ne 0 -and $result.Output -match "已存在") {
         Write-Info "同名服务可能仍在 delete-pending，等待 2s 后重试..."
         Start-Sleep -Seconds 2
-        $result = Invoke-AiRoot -Exe $exePath -Arguments @("install")
+        $result = Invoke-Conduit -Exe $exePath -Arguments @("install")
     }
 
     Write-Host $result.Output
@@ -226,7 +226,7 @@ function Install-Service {
         Write-Info "常见原因:"
         Write-Info "  - 数据目录 ACL 设置失败（需管理员，且不能被杀软锁定）"
         Write-Info "  - 同名服务仍处于 delete-pending（卸载后需等几秒）"
-        Write-Info "排查: AI-Root status / 事件查看器 / scripts\doctor.ps1"
+        Write-Info "排查: Conduit status / 事件查看器 / scripts\doctor.ps1"
         exit 1
     }
 }
@@ -243,7 +243,7 @@ if ($svc.Exists) {
             Write-Info "当前二进制未通过签名校验，update 一定会被拒绝。"
             Write-Info "可选方案:"
             Write-Info "  1) 用 scripts\install.ps1 -Force 重装（保留策略与日志）"
-            Write-Info "  2) 先给二进制签名，再 AI-Root trust-publisher <exe> 建立信任根"
+            Write-Info "  2) 先给二进制签名，再 Conduit trust-publisher <exe> 建立信任根"
             exit 1
         }
         # 用**已安装的副本**执行 update，而不是刚编译出来的源文件。
@@ -259,11 +259,11 @@ if ($svc.Exists) {
             Write-Warn "未找到已安装副本，退回用源文件执行；版本降级检查可能不准确"
         }
 
-        $u = Invoke-AiRoot -Exe $runner -Arguments @("update", $exePath)
+        $u = Invoke-Conduit -Exe $runner -Arguments @("update", $exePath)
         Write-Host $u.Output
         if ($u.ExitCode -ne 0) {
-            Write-Bad "更新失败（exit=$($u.ExitCode)）。AI-Root update 失败时会自动回滚到上一版本。"
-            Write-Info "确认服务状态: AI-Root status"
+            Write-Bad "更新失败（exit=$($u.ExitCode)）。Conduit update 失败时会自动回滚到上一版本。"
+            Write-Info "确认服务状态: Conduit status"
             exit 1
         }
         Write-Ok "更新完成"
@@ -272,7 +272,7 @@ if ($svc.Exists) {
         Write-Host ""
         Write-Host "=== 重装（卸载 -> 安装；策略/规则/日志保留）===" -ForegroundColor Cyan
         # 确认已在提权前完成（步骤 5.5），此处不再询问。
-        $u = Invoke-AiRoot -Exe $exePath -Arguments @("uninstall")
+        $u = Invoke-Conduit -Exe $exePath -Arguments @("uninstall")
         Write-Host $u.Output
         if ($u.ExitCode -ne 0) {
             Write-Bad "卸载失败，已中止（未执行安装）。"
@@ -304,7 +304,7 @@ else {
 Write-Host ""
 Write-Host "=== 安装后验证 ===" -ForegroundColor Cyan
 
-$svc2 = Get-AiRootServiceState
+$svc2 = Get-ConduitServiceState
 if ($svc2.Exists) {
     Write-Ok "服务已注册，状态: $($svc2.State)"
 } else {
@@ -314,20 +314,20 @@ if ($svc2.Exists) {
 
 if ($svc2.State -ne "Running") {
     Write-Info "服务未运行，尝试启动..."
-    $s = Invoke-AiRoot -Exe $exePath -Arguments @("start")
+    $s = Invoke-Conduit -Exe $exePath -Arguments @("start")
     Write-Host $s.Output
     Start-Sleep -Seconds 2
-    $svc2 = Get-AiRootServiceState
+    $svc2 = Get-ConduitServiceState
     if ($svc2.State -eq "Running") {
         Write-Ok "服务已启动"
     } else {
         Write-Warn "服务仍未进入 Running（当前: $($svc2.State)）"
-        Write-Info "查看: AI-Root status，或事件查看器 -> Windows 日志 -> 系统"
+        Write-Info "查看: Conduit status，或事件查看器 -> Windows 日志 -> 系统"
     }
 }
 
 # 配置层校验（只读）
-$chk = Invoke-AiRoot -Exe $exePath -Arguments @("config", "check")
+$chk = Invoke-Conduit -Exe $exePath -Arguments @("config", "check")
 if ($chk.ExitCode -eq 0) {
     Write-Ok "配置校验通过"
 } else {
@@ -336,7 +336,7 @@ if ($chk.ExitCode -eq 0) {
 }
 
 # 数据目录 ACL 提示（真正的强制校验在服务启动时，验证失败会拒绝启动）
-$dataDir = Join-Path $env:ProgramData "AI-Root"
+$dataDir = Join-Path $env:ProgramData "Conduit"
 if (Test-Path $dataDir) {
     $acl = (& icacls $dataDir 2>&1 | Out-String)
     if ($acl -match "BUILTIN\\Users:.*\((M|F|W)\)" -or $acl -match "Everyone:.*\((M|F|W)\)") {
@@ -354,7 +354,7 @@ if (Test-Path $dataDir) {
 $smoke = $null
 $smokeOk = $false
 for ($i = 1; $i -le 10; $i++) {
-    $smoke = Invoke-AiRoot -Exe $exePath -Arguments @("exec", "whoami")
+    $smoke = Invoke-Conduit -Exe $exePath -Arguments @("exec", "whoami")
     if ($smoke.ExitCode -eq 0 -and $smoke.Output -match "SYSTEM") {
         $smokeOk = $true
         break
@@ -367,14 +367,14 @@ if ($smokeOk) {
 } else {
     Write-Warn "中继在 10 秒内未就绪（服务状态为 $($svc2.State)）"
     Write-Info (($smoke.Output -split "`r?`n" | Select-Object -First 3) -join " / ")
-    Write-Info "排查: AI-Root status / 事件查看器 / scripts\doctor.ps1"
+    Write-Info "排查: Conduit status / 事件查看器 / scripts\doctor.ps1"
 }
 
 Write-Host ""
 Write-Host "=== 完成 ===" -ForegroundColor Green
 Write-Host "  服务状态: $($svc2.State)"
-Write-Host "  使用示例: AI-Root exec git --version"
-Write-Host "  查看策略: AI-Root policy"
-Write-Host "  查看待确认: AI-Root pending"
+Write-Host "  使用示例: Conduit exec git --version"
+Write-Host "  查看策略: Conduit policy"
+Write-Host "  查看待确认: Conduit pending"
 Write-Host "  卸载: scripts\uninstall.ps1"
 exit 0

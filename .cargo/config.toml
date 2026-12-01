@@ -9,7 +9,7 @@
 #   哪、把它交给 cargo"这一件真正与机器相关的事。
 #
 # 前置（为什么现在能这么干净）：
-#   仓库须置于纯 ASCII 路径下（例如 D:\src\AI-Root）。
+#   仓库须置于纯 ASCII 路径下（例如 D:\src\Conduit）。
 #   若路径含中文（如「工具」），MinGW 的 ld/dlltool 会按 ANSI 代码页解释路径，导致
 #   "cannot find ...\工具\...\libsyn-xxx.rlib"（文件存在却找不到），
 #   因而被迫引入外部 CARGO_TARGET_DIR + ASCII 校验等一整套绕行机制。路径 ASCII 化后

@@ -1,6 +1,6 @@
-# AI-Root 用户偏好（示例）
+# Conduit 用户偏好（示例）
 #
-# 位置：%LOCALAPPDATA%\AI-Root\user.toml
+# 位置：%LOCALAPPDATA%\Conduit\user.toml
 # 权限：当前用户完全控制（不需要管理员）
 #
 # ⚠ 这一层**只能收紧**，不能放宽。原因：Agent 以当前用户身份运行，
@@ -8,7 +8,7 @@
 #   因此这里没有 rules / approved_services / trusted_publishers 等字段 ——
 #   写了会直接报错（不是忽略），且整层不生效（结果只会更严）。
 #
-# 校验：AI-Root config check
+# 校验：Conduit config check
 
 version = 2
 

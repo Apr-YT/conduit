@@ -14,8 +14,8 @@ $ErrorActionPreference = "Continue"
 # ============================================================
 # 输出
 # ============================================================
-$script:AiRootWarnCount = 0
-$script:AiRootFailCount = 0
+$script:ConduitWarnCount = 0
+$script:ConduitFailCount = 0
 
 function Write-Head([string]$Text) {
     Write-Host ""
@@ -27,12 +27,12 @@ function Write-Ok([string]$Text) {
 }
 
 function Write-Warn([string]$Text) {
-    $script:AiRootWarnCount++
+    $script:ConduitWarnCount++
     Write-Host "  [WARN] $Text" -ForegroundColor Yellow
 }
 
 function Write-Bad([string]$Text) {
-    $script:AiRootFailCount++
+    $script:ConduitFailCount++
     Write-Host "  [FAIL] $Text" -ForegroundColor Red
 }
 
@@ -45,12 +45,12 @@ function Write-Note([string]$Text) {
     Write-Host "  $Text" -ForegroundColor Gray
 }
 
-function Get-AiRootWarnCount { return $script:AiRootWarnCount }
-function Get-AiRootFailCount { return $script:AiRootFailCount }
+function Get-ConduitWarnCount { return $script:ConduitWarnCount }
+function Get-ConduitFailCount { return $script:ConduitFailCount }
 
-function Reset-AiRootCounters {
-    $script:AiRootWarnCount = 0
-    $script:AiRootFailCount = 0
+function Reset-ConduitCounters {
+    $script:ConduitWarnCount = 0
+    $script:ConduitFailCount = 0
 }
 
 # ============================================================
@@ -79,13 +79,13 @@ function Get-BuildTargetDir([string]$RepoRoot) {
     if ($env:CARGO_TARGET_DIR) { return $env:CARGO_TARGET_DIR }
     if (-not (Test-AsciiPath $RepoRoot)) {
         $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { $env:TEMP }
-        return (Join-Path $base "AI-Root\build-target")
+        return (Join-Path $base "Conduit\build-target")
     }
     return (Join-Path $RepoRoot "target")
 }
 
-function Find-AiRootExe {
-    # 定位可用的 AI-Root.exe。
+function Find-ConduitExe {
+    # 定位可用的 Conduit.exe。
     # 返回 [pscustomobject]@{ Path = <string or $null>; Source = <说明> }
     param(
         [string]$RepoRoot,
@@ -99,15 +99,15 @@ function Find-AiRootExe {
         return [pscustomobject]@{ Path = $null; Source = "命令行 -Exe 指向的文件不存在: $Explicit" }
     }
 
-    if ($env:AIROOT_EXE -and (Test-Path $env:AIROOT_EXE)) {
-        return [pscustomobject]@{ Path = (Resolve-Path $env:AIROOT_EXE).Path; Source = "环境变量 AIROOT_EXE" }
+    if ($env:CONDUIT_EXE -and (Test-Path $env:CONDUIT_EXE)) {
+        return [pscustomobject]@{ Path = (Resolve-Path $env:CONDUIT_EXE).Path; Source = "环境变量 CONDUIT_EXE" }
     }
 
     $buildDir = Get-BuildTargetDir $RepoRoot
     if (Test-Path $buildDir) {
-        # 优先 <build>\<triple>\release\AI-Root.exe（显式 --target 的产物）
+        # 优先 <build>\<triple>\release\Conduit.exe（显式 --target 的产物）
         $cands = @()
-        $cands += Get-ChildItem -Path $buildDir -Filter "AI-Root.exe" -Recurse -ErrorAction SilentlyContinue |
+        $cands += Get-ChildItem -Path $buildDir -Filter "Conduit.exe" -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match "\\release\\" } |
             Sort-Object LastWriteTime -Descending
         foreach ($c in $cands) {
@@ -115,12 +115,12 @@ function Find-AiRootExe {
         }
     }
 
-    $installed = Join-Path $env:ProgramData "AI-Root\AI-Root.exe"
+    $installed = Join-Path $env:ProgramData "Conduit\Conduit.exe"
     if (Test-Path $installed) {
         return [pscustomobject]@{ Path = $installed; Source = "已安装的部署副本" }
     }
 
-    $onPath = Get-Command "AI-Root.exe" -ErrorAction SilentlyContinue
+    $onPath = Get-Command "Conduit.exe" -ErrorAction SilentlyContinue
     if ($onPath) {
         return [pscustomobject]@{ Path = $onPath.Source; Source = "PATH" }
     }
@@ -137,10 +137,10 @@ function Test-IsAdmin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Get-AiRootServiceState {
+function Get-ConduitServiceState {
     # 用 sc.exe 而不是 Get-Service：不依赖服务控制管理器的 PowerShell 提供程序，
     # 且能区分「不存在」与「存在但查询失败」。
-    $raw = & sc.exe query "AI-Root" 2>&1 | Out-String
+    $raw = & sc.exe query "Conduit" 2>&1 | Out-String
     if ($raw -match "1060" -or $raw -match "does not exist" -or $raw -match "指定的服务未安装") {
         return [pscustomobject]@{ Exists = $false; State = "NotInstalled"; Raw = $raw }
     }
@@ -152,12 +152,12 @@ function Get-AiRootServiceState {
 }
 
 # ============================================================
-# 调用 AI-Root
+# 调用 Conduit
 # ============================================================
-function Invoke-AiRoot {
-    # 调用 AI-Root 并捕获输出与退出码。
+function Invoke-Conduit {
+    # 调用 Conduit 并捕获输出与退出码。
     #
-    # 编码：AI-Root 的 stdout 是 **UTF-8**，而 Windows PowerShell 5.1 默认按控制台
+    # 编码：Conduit 的 stdout 是 **UTF-8**，而 Windows PowerShell 5.1 默认按控制台
     # 代码页（中文机器为 GBK/936）解码子进程输出 —— 不切换就会把中文提示读成
     # 「绛惧悕淇℃伅」这类乱码，用户根本看不懂安装结果与签名错误。
     #

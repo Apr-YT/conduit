@@ -13,9 +13,9 @@
 //!
 //! ```text
 //! ① 代码默认值      PolicyFile::default_autonomy()
-//! ② 用户偏好        %LOCALAPPDATA%\AI-Root\user.toml      ← 当前用户可写
-//! ③ 管理员授权策略  %ProgramData%\AI-Root\policy.toml     ← 仅管理员可写（权威）
-//!    + 规则目录     %ProgramData%\AI-Root\rules.d\*.toml
+//! ② 用户偏好        %LOCALAPPDATA%\Conduit\user.toml      ← 当前用户可写
+//! ③ 管理员授权策略  %ProgramData%\Conduit\policy.toml     ← 仅管理员可写（权威）
+//!    + 规则目录     %ProgramData%\Conduit\rules.d\*.toml
 //! ```
 //!
 //! ### 为什么用户层「只能收紧」
@@ -77,9 +77,9 @@ pub const LAYOUT_VERSION: u32 = 2;
 /// 路径集合
 #[derive(Debug, Clone)]
 pub struct Paths {
-    /// 机器级目录：`%ProgramData%\AI-Root`（可用 `AIROOT_DATA_DIR` 覆盖，仅测试/隔离用）
+    /// 机器级目录：`%ProgramData%\Conduit`（可用 `CONDUIT_DATA_DIR` 覆盖，仅测试/隔离用）
     pub machine: PathBuf,
-    /// 用户级目录：`%LOCALAPPDATA%\AI-Root`（可用 `AIROOT_USER_DIR` 覆盖，仅测试用）
+    /// 用户级目录：`%LOCALAPPDATA%\Conduit`（可用 `CONDUIT_USER_DIR` 覆盖，仅测试用）
     pub user: PathBuf,
 }
 
@@ -120,15 +120,15 @@ impl Paths {
     }
 }
 
-/// 机器级数据目录（`%ProgramData%\AI-Root`）
+/// 机器级数据目录（`%ProgramData%\Conduit`）
 pub fn machine_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("AIROOT_DATA_DIR") {
+    if let Ok(dir) = std::env::var("CONDUIT_DATA_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir);
         }
     }
     let base = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
-    Path::new(&base).join("AI-Root")
+    Path::new(&base).join("Conduit")
 }
 
 /// 该路径是否落在 SYSTEM 内置账户的 `AppData\Local` 下（AR-U4）。
@@ -150,39 +150,39 @@ fn user_layer_note(paths: &Paths) -> Option<String> {
     }
     Some(format!(
         "当前身份解析到的用户配置目录是 SYSTEM 内置账户的 {}；登录用户 \
-         %LOCALAPPDATA%\\AI-Root\\user.toml 不会对服务生效。若要让偏好真正生效，\
-         请写进管理员策略或规则目录（或用 AIROOT_USER_DIR 显式指定）",
+         %LOCALAPPDATA%\\Conduit\\user.toml 不会对服务生效。若要让偏好真正生效，\
+         请写进管理员策略或规则目录（或用 CONDUIT_USER_DIR 显式指定）",
         p.display()
     ))
 }
 
-/// 用户级配置目录（`%LOCALAPPDATA%\AI-Root`）
+/// 用户级配置目录（`%LOCALAPPDATA%\Conduit`）
 ///
 /// 为什么用 LOCALAPPDATA 而不是 APPDATA：偏好配置不需要漫游，
 /// 且漫游目录在域环境下可能被策略重定向/同步，不适合放"只影响本机行为"的偏好。
 pub fn user_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("AIROOT_USER_DIR") {
+    if let Ok(dir) = std::env::var("CONDUIT_USER_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir);
         }
     }
     if let Ok(base) = std::env::var("LOCALAPPDATA") {
         if !base.trim().is_empty() {
-            return Path::new(&base).join("AI-Root");
+            return Path::new(&base).join("Conduit");
         }
     }
     // 兜底：%USERPROFILE%\AppData\Local
     if let Ok(home) = std::env::var("USERPROFILE") {
-        return Path::new(&home).join("AppData").join("Local").join("AI-Root");
+        return Path::new(&home).join("AppData").join("Local").join("Conduit");
     }
-    PathBuf::from("C:\\ProgramData\\AI-Root\\user-fallback")
+    PathBuf::from("C:\\ProgramData\\Conduit\\user-fallback")
 }
 
 // ============================================================
 // 用户配置
 // ============================================================
 
-/// 用户偏好（`%LOCALAPPDATA%\AI-Root\user.toml`）。
+/// 用户偏好（`%LOCALAPPDATA%\Conduit\user.toml`）。
 ///
 /// ⚠ 这里**故意**不包含任何能放宽授权的字段。见模块文档。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -257,7 +257,7 @@ impl LayerState {
     }
 }
 
-/// 各层状态（供 `AI-Root config check` 展示）
+/// 各层状态（供 `Conduit config check` 展示）
 #[derive(Debug, Clone, Default)]
 pub struct Layers {
     pub admin: LayerState,
@@ -280,6 +280,60 @@ pub struct Effective {
 // 加载
 // ============================================================
 
+/// 上一版可用策略的快照路径。
+fn last_good_path(paths: &Paths) -> std::path::PathBuf {
+    paths.state().join("policy.last-good.toml")
+}
+
+/// 解析成功后刷新快照。写失败忽略 —— 客户端没有数据目录的写权限是正常情况。
+fn remember_good_policy(paths: &Paths, raw: &str) {
+    let p = last_good_path(paths);
+    // 内容没变就不重写，避免每次加载都动磁盘
+    if let Ok(existing) = std::fs::read_to_string(&p) {
+        if existing == raw {
+            return;
+        }
+    }
+    let _ = std::fs::write(&p, raw);
+}
+
+/// 策略解析失败时，用上一版可用快照顶上。
+///
+/// 动机来自一次真实事故：给 `PolicyFile` 加了新字段，但**运行中的旧服务**不认识它，
+/// `deny_unknown_fields` 让整份策略解析失败 → 降级 `locked_down` → 而降级态只放行
+/// 只读查询，连写回策略文件的通道也一起锁死，只能靠 UAC 换二进制才救回来。
+/// 有快照就能自动恢复，坏文件另存为 `policy.toml.broken-<时间戳>` 留档排查。
+fn restore_last_good(
+    paths: &Paths,
+    bad_reason: &str,
+    notes: &mut Vec<String>,
+) -> Option<PolicyFile> {
+    let last = last_good_path(paths);
+    let raw = std::fs::read_to_string(&last).ok()?;
+    let parsed: PolicyFile = toml::from_str(&raw).ok()?;
+
+    let cur = paths.policy();
+    if cur.exists() {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let broken = cur.with_file_name(format!("policy.toml.broken-{stamp}"));
+        let _ = std::fs::copy(&cur, &broken);
+    }
+    let _ = std::fs::write(&cur, &raw);
+    // 恢复必须留痕：`config check` 在恢复成功后看到的是「已加载」，
+    // 不记事件的话这次事故就只活在管理员没看到的 stdout 里。
+    crate::common::log_event(serde_json::json!({
+        "ts": crate::common::now_str(),
+        "type": "policy_auto_restore",
+        "reason": bad_reason,
+        "snapshot": last.display().to_string(),
+    }));
+    notes.push(format!(
+        "策略解析失败（{bad_reason}），已从上一版可用策略自动恢复：{}",
+        last.display()
+    ));
+    Some(parsed)
+}
+
 /// 加载并合并三层配置（服务端唯一入口）
 pub fn load(paths: &Paths) -> Effective {
     let mut layers = Layers::default();
@@ -296,7 +350,7 @@ pub fn load(paths: &Paths) -> Effective {
                 let msg = format!(
                     "策略文件缺失但存在初始化标记（{}）。\
                      这通常意味着策略被误删或被清理工具删除 —— 拒绝回落到默认策略（那会放宽权限）。\
-                     恢复方式：从备份恢复该文件，或删除标记后执行 `AI-Root config init` 重新生成。",
+                     恢复方式：从备份恢复该文件，或删除标记后执行 `Conduit config init` 重新生成。",
                     paths.policy_marker().display()
                 );
                 layers.admin = LayerState::Error(msg.clone());
@@ -320,8 +374,24 @@ pub fn load(paths: &Paths) -> Effective {
         }
         Err(e) => {
             layers.admin = LayerState::Error(e.clone());
-            file = PolicyFile::locked_down();
-            state = LoadState::Degraded(e);
+            match restore_last_good(paths, &e, &mut notes) {
+                Some(f) => {
+                    // 恢复成功：策略仍可用，但 layers.admin 保持 Error，让 `config check` 能报告这次事故
+                    file = f;
+                    state = LoadState::Loaded;
+                }
+                None => {
+                    file = PolicyFile::locked_down();
+                    state = LoadState::Degraded(e);
+                }
+            }
+        }
+    }
+
+    // 成功拿到可用策略后刷新快照（降级态不覆盖快照，否则会把好的那份也弄坏）
+    if !matches!(state, LoadState::Degraded(_)) {
+        if let Ok(raw) = std::fs::read_to_string(paths.policy()) {
+            remember_good_policy(paths, &raw);
         }
     }
 
@@ -374,6 +444,134 @@ pub fn load(paths: &Paths) -> Effective {
     }
 }
 
+/// 受控修改策略文件的**顶层**键。
+///
+/// 动机：策略文件 ACL 是 SYSTEM 写、安装用户只读，所以过去每次改策略都得写一个
+/// 临时脚本经中继以 SYSTEM 身份去改 —— 麻烦且容易把文件改坏。
+/// 这里提供一个只碰顶层标量/数组键、写回后立即校验、失败自动还原的入口。
+///
+/// 不开放 `rule` / `rules`：规则数组有太多语义（重复 id、字段拼写），
+/// 让它们继续走作者手工编辑或 `config init`。
+pub fn set_key(paths: &Paths, key: &str, raw_value: &str) -> Result<String, String> {
+    const ALLOWED: &[&str] = &[
+        "mode",
+        "default_decision",
+        "workspace_roots",
+        "approved_services",
+        "trusted_publishers",
+        "allow_legacy_shell",
+        "bypass_builtin",
+        "confirm_timeout_secs",
+        "build_dirs",
+    ];
+    if !ALLOWED.contains(&key) {
+        return Err(format!(
+            "不支持修改 `{key}`。可改的顶层键：{}",
+            ALLOWED.join(", ")
+        ));
+    }
+
+    // 先确认值是合法 TOML，并且类型与现有值一致（防止把字符串塞进布尔位）
+    let probe: toml::Table = format!("{key} = {raw_value}")
+        .parse()
+        .map_err(|e| format!("值无法解析为 TOML：{e}"))?;
+    let new_val = probe
+        .get(key)
+        .cloned()
+        .ok_or_else(|| "值解析为空".to_string())?;
+
+    let path = paths.policy();
+    let original = std::fs::read_to_string(&path).map_err(|e| format!("读取策略失败：{e}"))?;
+
+    if let Ok(current) = parse_policy_file(&path) {
+        let cur_table: toml::Table = original
+            .parse()
+            .map_err(|e| format!("当前策略无法解析：{e}"))?;
+        if let Some(cur_val) = cur_table.get(key) {
+            let same_kind = matches!(
+                (cur_val, &new_val),
+                (toml::Value::String(_), toml::Value::String(_))
+                    | (toml::Value::Boolean(_), toml::Value::Boolean(_))
+                    | (toml::Value::Integer(_), toml::Value::Integer(_))
+                    | (toml::Value::Array(_), toml::Value::Array(_))
+            );
+            if !same_kind {
+                return Err(format!(
+                    "类型不匹配：`{key}` 当前是 {}，新值是 {}",
+                    toml_kind(cur_val),
+                    toml_kind(&new_val)
+                ));
+            }
+        }
+        let _ = current;
+    }
+
+    let new_line = format!("{key} = {raw_value}");
+    let mut out = String::new();
+    let mut replaced = false;
+    for line in original.lines() {
+        let t = line.trim_start();
+        let is_key_line = !replaced
+            && (t.starts_with(&format!("{key} "))
+                || t.starts_with(&format!("{key}="))
+                || t.starts_with(&format!("{key}\t")));
+        if is_key_line {
+            out.push_str(&new_line);
+            out.push('\n');
+            replaced = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    if !replaced {
+        // 没有这个键：插到 `version = N` 之后，保持顶层区在规则表之前
+        let mut rebuilt = String::new();
+        let mut inserted = false;
+        for line in out.lines() {
+            rebuilt.push_str(line);
+            rebuilt.push('\n');
+            if !inserted && line.trim_start().starts_with("version") {
+                rebuilt.push_str(&new_line);
+                rebuilt.push('\n');
+                inserted = true;
+            }
+        }
+        if !inserted {
+            return Err("策略文件缺少 version 行，拒绝插入".into());
+        }
+        out = rebuilt;
+    }
+
+    std::fs::write(&path, &out).map_err(|e| format!("写入策略失败：{e}"))?;
+
+    // 写回后立刻校验；失败则原样还原，绝不让半坏的文件留在磁盘上
+    if let Err(e) = parse_policy_file(&path) {
+        let _ = std::fs::write(&path, &original);
+        return Err(format!("写回后校验失败，已还原为原内容：{e}"));
+    }
+    crate::common::log_event(serde_json::json!({
+        "ts": crate::common::now_str(),
+        "type": "policy_edit",
+        "key": key,
+        "value": new_line,
+    }));
+    Ok(new_line)
+}
+
+fn toml_kind(v: &toml::Value) -> &'static str {
+    match v {
+        toml::Value::String(_) => "字符串",
+        toml::Value::Integer(_) => "整数",
+        toml::Value::Float(_) => "浮点",
+        toml::Value::Boolean(_) => "布尔",
+        toml::Value::Array(_) => "数组",
+        toml::Value::Table(_) => "表",
+        toml::Value::Datetime(_) => "日期时间",
+    }
+}
+
 /// 只读加载：不创建/不迁移任何文件（供 `config show` / `signature` 等展示命令）
 pub fn load_readonly(paths: &Paths) -> Effective {
     let mut layers = Layers::default();
@@ -389,8 +587,23 @@ pub fn load_readonly(paths: &Paths) -> Effective {
             }
             Err(e) => {
                 layers.admin = LayerState::Error(e.clone());
-                file = PolicyFile::locked_down();
-                state = LoadState::Degraded(e);
+                // 只读加载不写任何文件：能读快照就展示它，但仍明确标注这是快照
+                match std::fs::read_to_string(last_good_path(paths))
+                    .ok()
+                    .and_then(|raw| toml::from_str::<PolicyFile>(&raw).ok())
+                {
+                    Some(f) => {
+                        file = f;
+                        state = LoadState::Loaded;
+                        notes.push(
+                            "策略解析失败，当前展示的是上一版可用策略快照（未写回）".into(),
+                        );
+                    }
+                    None => {
+                        file = PolicyFile::locked_down();
+                        state = LoadState::Degraded(e);
+                    }
+                }
             }
         }
         if let Err(e) = merge_rules(paths, &mut file, &mut layers) {
@@ -405,7 +618,7 @@ pub fn load_readonly(paths: &Paths) -> Effective {
         state = LoadState::Degraded(msg);
     } else {
         layers.admin = LayerState::Missing;
-        notes.push("策略尚未初始化（首次 install 或 `AI-Root config init` 后生成）".into());
+        notes.push("策略尚未初始化（首次 install 或 `Conduit config init` 后生成）".into());
     }
 
     match load_user(paths) {
@@ -512,7 +725,7 @@ fn parse_policy_file(path: &Path) -> Result<PolicyFile, String> {
 
     if f.version > POLICY_VERSION {
         return Err(format!(
-            "策略版本 {} 高于本程序支持的 {POLICY_VERSION}，拒绝猜测语义（请升级 AI-Root）",
+            "策略版本 {} 高于本程序支持的 {POLICY_VERSION}，拒绝猜测语义（请升级 Conduit）",
             f.version
         ));
     }
@@ -671,15 +884,15 @@ pub fn write_default_policy(paths: &Paths) -> Result<(), String> {
 /// 序列化并写策略文件（原子写：先写 .tmp 再 rename）
 pub fn write_policy(paths: &Paths, file: &PolicyFile) -> Result<(), String> {
     let header = "\
-# AI-Root 授权策略（管理员维护）
+# Conduit 授权策略（管理员维护）
 #
-# 位置：%ProgramData%\\AI-Root\\policy.toml
+# 位置：%ProgramData%\\Conduit\\policy.toml
 # 权限：SYSTEM:F / Administrators:F / 安装用户:R —— 普通 Agent 只能读
 #
 # 判定顺序：内置保护 → deny 规则 → approved_services → allow 规则 → confirm 规则 → default_decision
 # 规则也可拆到 rules.d\\*.toml（推荐，便于按主题维护）
 #
-# 改完执行 `AI-Root config check` 校验，无需重启服务（下次请求即生效）。
+# 改完执行 `Conduit config check` 校验，无需重启服务（下次请求即生效）。
 ";
     let body = toml::to_string_pretty(file).map_err(|e| format!("序列化策略失败: {e}"))?;
     atomic_write(&paths.policy(), format!("{header}\n{body}").as_bytes())
@@ -1028,25 +1241,25 @@ mod tests {
     fn system_profile_path_is_detected() {
         assert!(
             is_system_profile_path(Path::new(
-                r"C:\Windows\System32\config\systemprofile\AppData\Local\AI-Root\user.toml"
+                r"C:\Windows\System32\config\systemprofile\AppData\Local\Conduit\user.toml"
             )),
             "应为 SYSTEM 内置账户目录"
         );
         // 大小写与斜杠方向不应影响判断
         assert!(is_system_profile_path(Path::new(
-            r"c:\windows\system32\config\systemprofile\appdata\local\ai-root\user.toml"
+            r"c:\windows\system32\config\systemprofile\appdata\local\Conduit\user.toml"
         )));
         assert!(!is_system_profile_path(Path::new(
-            r"C:\Users\Admin\AppData\Local\AI-Root\user.toml"
+            r"C:\Users\Admin\AppData\Local\Conduit\user.toml"
         )));
     }
 
     #[test]
     fn system_profile_user_layer_produces_note() {
         let p = Paths {
-            machine: PathBuf::from(r"C:\ProgramData\AI-Root"),
+            machine: PathBuf::from(r"C:\ProgramData\Conduit"),
             user: PathBuf::from(
-                r"C:\Windows\System32\config\systemprofile\AppData\Local\AI-Root",
+                r"C:\Windows\System32\config\systemprofile\AppData\Local\Conduit",
             ),
         };
         let n = user_layer_note(&p).expect("SYSTEM 内置账户目录必须给出说明");
@@ -1055,15 +1268,15 @@ mod tests {
 
         // 普通用户目录不应刷噪音
         let q = Paths {
-            machine: PathBuf::from(r"C:\ProgramData\AI-Root"),
-            user: PathBuf::from(r"C:\Users\Admin\AppData\Local\AI-Root"),
+            machine: PathBuf::from(r"C:\ProgramData\Conduit"),
+            user: PathBuf::from(r"C:\Users\Admin\AppData\Local\Conduit"),
         };
         assert!(user_layer_note(&q).is_none());
     }
 
     /// 构造完全隔离的路径集合（不依赖进程级环境变量，避免并行测试互相干扰）
     fn tmp_paths(tag: &str) -> Paths {
-        let base = std::env::temp_dir().join(format!("airoot-cfg-{tag}-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("CONDUIT-cfg-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("machine")).unwrap();
         std::fs::create_dir_all(base.join("user")).unwrap();

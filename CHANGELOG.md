@@ -1,9 +1,116 @@
 # Changelog
 
-本文件记录 AI-Root 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+本文件记录 Conduit 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
 ## [Unreleased]
+
+
+## [1.5.0] - 2026-12-01
+
+### Changed
+
+- **项目改名：AI-Root 更名为 Conduit。** crate 名、二进制（`Conduit.exe`）、
+  服务名（`Conduit`）、命名管道（`\\.\pipe\Conduit`）、机器级数据目录
+  （`%ProgramData%\Conduit`）、环境变量（`CONDUIT_EXE` / `CONDUIT_DATA_DIR`）
+  全部同步；资源文件改为 `assets/Conduit.rc` / `Conduit.ico`。
+  1.4.x 及更早的条目保留原名，那是当时的事实。
+  **升级注意**：旧服务 `AI-Root` 与旧目录 `%ProgramData%\AI-Root` 不会被自动识别。
+  迁移步骤：停旧服务 → `sc.exe delete AI-Root` → 把旧目录内容整体搬到
+  `%ProgramData%\Conduit`（`secrets\token.txt` 一起搬，否则客户端令牌对不上）
+  → 用新二进制安装服务。
+
+### Added
+
+- `Conduit explain <程序> [参数...]`：只判不跑。按真实判定链逐层打印
+  （builtin → degraded → mode → deny → approved-service → allow → confirm → default），
+  标明哪一层决定了结果、哪一层命中后被 `bypass_builtin` 跳过。结论直接取自
+  `Policy::evaluate`，并由 `explain_agrees_with_evaluate` 测试钉住二者不漂移。
+  支持 `--shell`、`--cwd`、`--json`。
+
+- `Conduit log [--caller X] [--type Y] [--since 1h] [--limit N] [--json]`：
+  一次性查询 `events.jsonl`，不跟随。`tail` 是给人盯屏的，`log` 给程序查。
+
+- `Conduit exec --background` 与 `Conduit job`：后台执行立即返回 job id，
+  输出落 `jobs\<id>.out|.err`，绕开 `run --timeout` 的 10 分钟上限。
+  `job` 支持列出（无参数）、查看、`--wait`（默认 60s）、`--kill`（经中继
+  taskkill）、`--json`。
+
+- `Conduit exec --as-user`：以发起请求的用户身份执行，而不是服务的 SYSTEM。
+  最终实现为**客户端本地执行**（中继只做策略判定）：中继是 SYSTEM，要"降"到
+  用户身份必须复制调用方 token 再 `CreateProcessAsUser`，这条链在 token 授权不足
+  时会以 ACCESS_DENIED(5) 失败，而失败条件取决于发起请求的进程（DACL 裁剪程度
+  不同），实测时好时坏且错误码无更细线索。客户端本来就是这个用户，本地直跑稳定。
+  取舍：该路径**不经过服务端审计**，且需要提权的操作会失败（`diskpart` 报
+  os error 740）；执行前仍走同一套策略判定，Deny 直接停、Confirm 也停
+  （本地没有确认通道）。
+
+- 策略新增 `bypass_builtin`：跳过 `builtin:shell-host` / `downloader` /
+  `destructive` 三类硬编码拦截（`self-protect` 永远生效）。把这些护栏交还给
+  运营者显式决定，而不是改源码才能放开。
+
+- 策略新增 `build_dirs`：`update` 的本地构建白名单。待更新二进制落在这些目录
+  下时跳过 Authenticode 验证，用于自己编译自己部署的回路。
+
+- **策略自愈**：每次成功加载后把生效策略快照到 `state\policy.last-good.toml`；
+  解析失败（加字段、手改错字符）时自动用快照顶上，坏文件另存
+  `policy.toml.broken-<时间戳>`，并写一条 `policy_auto_restore` 事件
+  （含解析错误原文与行号）。此前这种情况会降级 `locked_down`，而降级态只放行
+  只读查询，连写回策略文件的通道也会一起锁死，只能靠 UAC 换二进制救回。
+  `config show` 这类只读加载不写文件，只展示快照并标注。
+
+- **`Conduit config set <key>=<value>`**：受控修改策略文件的顶层键。
+  策略文件 ACL 是 SYSTEM 写、安装用户只读，过去每次改配置都要写临时脚本经中继
+  去改。新增 `policy_edit` op 走管道，服务端以 SYSTEM 写回，只接受
+  `mode` / `default_decision` / `workspace_roots` / `approved_services` /
+  `trusted_publishers` / `allow_legacy_shell` / `bypass_builtin` /
+  `confirm_timeout_secs` / `build_dirs` 九个顶层键（不开放 `rule` / `rules`，
+  规则数组的语义交给手工编辑）。写前校验值可解析且类型与现值一致，写后立即
+  重新解析，失败原样还原；每次修改写一条 `policy_edit` 审计事件。
+
+- **`Conduit doctor`**：一条命令体检。汇总服务、令牌、启用标志、策略（模式/
+  默认决策/规则数/是否降级）、自愈快照是否存在、审计流大小（超 50 MB 提示归档）、
+  未清理的 `policy.toml.broken-*`，最后给出「全部正常 / N 项警告 / N 项失败」。
+
+- **`exec --capture`**：捕获输出后走中继同一套解码再打印。默认直通，让 TUI 与
+  交互式程序正常；但 `wsl.exe --status` 这类输出 UTF-16 的程序直通到终端会花屏
+  （`--as-user` 本地执行不经过服务端解码），加这个开关就好。
+
+- **`job <id>` 支持唯一前缀**：作业 id 是时间戳（`1796109144-261`），每次完整
+  复制很烦。现在输前几位能唯一命中即可，歧义时报出所有候选。
+
+### Fixed
+
+- **`update` 从未成功过**。`query_config().executable_path` 是完整命令行
+  （注册时带 `--service`），代码却当纯路径去 `rename`，每次都以「系统找不到
+  指定的文件」失败。新增 `image_path_of` 剥离参数。
+- **`update` 在非提权客户端里必然失败**：停服务靠 install 授权的 STOP/START
+  就够，但写 `%ProgramData%\Conduit` 需要提权。现在非提权时用 UAC 重新拉起
+  自己，并把退出码接回主流程 —— 此前提权子进程失败也会打印「已成功」，
+  正是它掩盖了上一条。
+- **`update` 的复制后校验**拿 `report.file_sha256` 比对，本地构建路径下
+  `report` 根本不存在。改为直接比「暂存副本 vs 源文件」的哈希，两条信任路径通用。
+- **`job` 输出永远为空**：`read_to_string` 遇到 GBK 字节（ping、robocopy）
+  直接 `Err`，被 `unwrap_or_default` 吞成空串。改为读原始字节再走中继同一套
+  `decode_output`。
+- **UTF-16 输出乱码**：`decode_output` 先判 `is_ascii()`，而 `W\0S\0L\0`
+  每个字节都小于 0x80，会被当成 ASCII 返回含 NUL 的「文本」。UTF-16 检测
+  （BOM 优先，无 BOM 时看「奇数位过半为 0」）现在提到 ASCII 之前。
+
+- `exec --as-user` 的 `CreateProcessAsUser` 返回 Win32 错误 5，四个独立成因：
+  LocalSystem 的 token 里 `SeAssignPrimaryTokenPrivilege` 默认 disabled，需显式
+  `AdjustTokenPrivileges` 打开（`whoami /priv` 显示「已启用」是继承后的结果，
+  有误导性）；`DuplicateTokenEx` 用 `TOKEN_ALL_ACCESS` 请求会被调用方 token 的
+  DACL **静默裁剪**，拿不到 `TOKEN_ASSIGN_PRIMARY` —— 裁剪多少取决于发起请求的
+  进程，表现为「时好时坏」，改用 `MAXIMUM_ALLOWED` 后消失；**部署目录对安装用户
+  只有 `(R)`、没有执行权限**，助手进程用该 exe 启动必然 ACCESS_DENIED，现在复制
+  一份到 `C:\Users\Public` 再启动、跑完即删（改用 cmd 批处理的方案被否掉了：
+  它会让参数经 cmd 二次解析，`wsl --status` 会变成 bash 命令）；助手写不进受 ACL
+  保护的 `ProgramData\jobs`，输出也落 `C:\Users\Public`。
+
+### Tests
+
+- 204 passed（新增 explain/evaluate 一致性与 UTF-16 解码用例）。
 
 
 ## [1.4.2] - 2026-10-21

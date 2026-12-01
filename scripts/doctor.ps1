@@ -185,38 +185,38 @@ if (Test-IsAdmin) {
 # ============================================================
 # 6. 服务状态
 # ============================================================
-$svc = Get-AiRootServiceState
+$svc = Get-ConduitServiceState
 if ($svc.Exists) {
-    Add-Result "AI-Root 服务" "OK" "已安装，状态: $($svc.State)" ""
+    Add-Result "Conduit 服务" "OK" "已安装，状态: $($svc.State)" ""
 } else {
-    Add-Result "AI-Root 服务" "INFO" "未安装（首次使用执行 scripts\install.ps1）" ""
+    Add-Result "Conduit 服务" "INFO" "未安装（首次使用执行 scripts\install.ps1）" ""
 }
 
 # ============================================================
 # 7. 二进制与配置
 # ============================================================
-$exe = Find-AiRootExe -RepoRoot $repoRoot
+$exe = Find-ConduitExe -RepoRoot $repoRoot
 if ($exe.Path) {
-    Add-Result "AI-Root.exe" "OK" "$($exe.Path)（来源: $($exe.Source)）" ""
-    $ver = Invoke-AiRoot -Exe $exe.Path -Arguments @("--version")
+    Add-Result "Conduit.exe" "OK" "$($exe.Path)（来源: $($exe.Source)）" ""
+    $ver = Invoke-Conduit -Exe $exe.Path -Arguments @("--version")
     if ($ver.ExitCode -eq 0) {
         Add-Result "版本" "OK" $ver.Output ""
     }
 
     # config check 是只读的（load_readonly / load_existing），不会创建目录
-    $machinePolicy = Join-Path $env:ProgramData "AI-Root\policy.toml"
-    $chk = Invoke-AiRoot -Exe $exe.Path -Arguments @("config", "check")
+    $machinePolicy = Join-Path $env:ProgramData "Conduit\policy.toml"
+    $chk = Invoke-Conduit -Exe $exe.Path -Arguments @("config", "check")
     if (-not (Test-Path $machinePolicy)) {
         # 「策略缺失」在 config check 里有意不算失败（首次使用不该报错），
         # 但直接显示「通过」会让人误以为授权策略已就绪。此处如实区分。
-        Add-Result "配置校验" "INFO" "策略尚未初始化（首次 install 或 AI-Root config init 后生成）" ""
+        Add-Result "配置校验" "INFO" "策略尚未初始化（首次 install 或 Conduit config init 后生成）" ""
     } elseif ($chk.ExitCode -eq 0) {
         Add-Result "配置校验" "OK" "全部配置层通过" ""
     } else {
-        Add-Result "配置校验" "FAIL" (($chk.Output -split "`r?`n" | Select-Object -First 6) -join " / ") "按提示修正 policy.toml / user.toml，或执行 AI-Root config check 查看完整输出"
+        Add-Result "配置校验" "FAIL" (($chk.Output -split "`r?`n" | Select-Object -First 6) -join " / ") "按提示修正 policy.toml / user.toml，或执行 Conduit config check 查看完整输出"
     }
 } else {
-    Add-Result "AI-Root.exe" "INFO" $exe.Source "编译: scripts\build.ps1"
+    Add-Result "Conduit.exe" "INFO" $exe.Source "编译: scripts\build.ps1"
 }
 
 # ============================================================
@@ -236,7 +236,7 @@ if ($Json) {
 }
 
 Write-Host ""
-Write-Host "AI-Root 环境体检" -ForegroundColor White
+Write-Host "Conduit 环境体检" -ForegroundColor White
 Write-Host "仓库: $repoRoot" -ForegroundColor DarkGray
 
 foreach ($r in $results) {

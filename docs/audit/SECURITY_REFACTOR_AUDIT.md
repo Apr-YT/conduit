@@ -1,4 +1,4 @@
-# AI-Root 安全重构审计报告
+# Conduit 安全重构审计报告
 
 > **历史记录（非当前行为依据）**
 >
@@ -21,11 +21,11 @@
 
 ```
 AI Agent / 编程助手（安装用户身份，非提权）
-        │  AI-Root run "..."   （客户端进程）
-        │  ① 读 %ProgramData%\AI-Root\token.txt
-        │  ② 连 \\.\pipe\AI-Root
+        │  Conduit run "..."   （客户端进程）
+        │  ① 读 %ProgramData%\Conduit\token.txt
+        │  ② 连 \\.\pipe\Conduit
         ▼
-LocalSystem 服务进程（AI-Root.exe --service）
+LocalSystem 服务进程（Conduit.exe --service）
         │  ③ 管道 SDDL 校验连接方
         │  ④ 读帧 → validate_request → ct_eq 令牌比对
         │  ⑤ enabled.flag 检查
@@ -42,7 +42,7 @@ cmd.exe（SYSTEM 令牌）→ 任意子进程（SYSTEM）
 | 谁可以读令牌 | SYSTEM、Administrators、安装用户 | 数据目录 ACL `SYSTEM(F)+BA(F)+安装用户(R)` |
 | 谁可以**写**令牌/策略/日志 | SYSTEM、Administrators | 同上，`/inheritance:r` 已断继承 |
 | 谁可以停/启服务 | SYSTEM、Administrators、**安装用户**（`GRGX`） | `service.rs::grant_acl()`，install 时主动授予 |
-| 谁能替换服务二进制 | **拥有部署目录写权限者 = SYSTEM/Administrators**；但 `AI-Root update` 让安装用户**间接**做到 | 见 V-01 |
+| 谁能替换服务二进制 | **拥有部署目录写权限者 = SYSTEM/Administrators**；但 `Conduit update` 让安装用户**间接**做到 | 见 V-01 |
 | 令牌等价于 | **完整 SYSTEM 代码执行**（无操作分级、无路径约束、无参数约束） | 见 V-02 |
 
 **一句话**：当前模型是「一张令牌 = 一个 SYSTEM shell」。令牌的保密性与数据目录 ACL 是唯一防线；一旦令牌被读走（安装用户下任意进程都能读），防线即失效，且没有任何操作级授权。
@@ -51,14 +51,14 @@ cmd.exe（SYSTEM 令牌）→ 任意子进程（SYSTEM）
 
 | 能力 | 入口 | 是否需要令牌 | 实际效果 |
 |---|---|---|---|
-| 任意 SYSTEM 命令 | `AI-Root run "<任意>"` | 是（可读） | **SYSTEM 代码执行** |
-| 任意 SYSTEM 多行脚本 | `AI-Root run --file/--stdin` | 是（可读） | 同上，且 `&`/`|`/`()` 全语义 |
-| 替换 SYSTEM 服务二进制 | `AI-Root update <任意PE>` | **否** | **SYSTEM 代码执行**（V-01） |
-| 停止服务 | `AI-Root stop` | 否 | DoS（V-14） |
-| 启动服务 | `AI-Root start` | 否 | 重建 `enabled.flag`，绕过禁用开关 |
-| 查询状态 | `AI-Root status` | 否 | 信息泄露（低） |
+| 任意 SYSTEM 命令 | `Conduit run "<任意>"` | 是（可读） | **SYSTEM 代码执行** |
+| 任意 SYSTEM 多行脚本 | `Conduit run --file/--stdin` | 是（可读） | 同上，且 `&`/`|`/`()` 全语义 |
+| 替换 SYSTEM 服务二进制 | `Conduit update <任意PE>` | **否** | **SYSTEM 代码执行**（V-01） |
+| 停止服务 | `Conduit stop` | 否 | DoS（V-14） |
+| 启动服务 | `Conduit start` | 否 | 重建 `enabled.flag`，绕过禁用开关 |
+| 查询状态 | `Conduit status` | 否 | 信息泄露（低） |
 | 读取令牌 | 直接读文件 | — | 得到上述全部能力 |
-| 轮换令牌 | `AI-Root rotate-token` | 需写权限 | 普通用户被 ACL 拒绝（正确） |
+| 轮换令牌 | `Conduit rotate-token` | 需写权限 | 普通用户被 ACL 拒绝（正确） |
 | 修改策略/ACL/服务配置 | — | 需写权限/管理员 | 当前被 ACL 拒绝（正确），但**代码层面无显式保护** |
 
 ---
@@ -67,14 +67,14 @@ cmd.exe（SYSTEM 令牌）→ 任意子进程（SYSTEM）
 
 | 对象 | 路径 | 期望 ACL | 实际保障 |
 |---|---|---|---|
-| 服务二进制 | `%ProgramData%\AI-Root\AI-Root.exe` | SYSTEM:F + BA:F + 用户:R | 依赖 `set_dir_acl` 成功；**失败被静默忽略**（V-04） |
-| 令牌 | `%ProgramData%\AI-Root\token.txt` | 同上（用户可读） | 同上；已存在时不重新加固（V-16） |
-| 安装用户 SID | `%ProgramData%\AI-Root\sid.txt` | 同上 | 同上 |
-| 启用标志 | `%ProgramData%\AI-Root\enabled.flag` | 同上 | 同上 |
-| 审计日志 | `%ProgramData%\AI-Root\{exec.log,events.jsonl}` | SYSTEM:F + BA:F + 用户:R | 同上；写失败静默（V-11） |
-| 全局包装器 | `C:\Windows\AI-Root.cmd` | 仅管理员可写 | 正确（`C:\Windows` 默认 ACL） |
+| 服务二进制 | `%ProgramData%\Conduit\Conduit.exe` | SYSTEM:F + BA:F + 用户:R | 依赖 `set_dir_acl` 成功；**失败被静默忽略**（V-04） |
+| 令牌 | `%ProgramData%\Conduit\token.txt` | 同上（用户可读） | 同上；已存在时不重新加固（V-16） |
+| 安装用户 SID | `%ProgramData%\Conduit\sid.txt` | 同上 | 同上 |
+| 启用标志 | `%ProgramData%\Conduit\enabled.flag` | 同上 | 同上 |
+| 审计日志 | `%ProgramData%\Conduit\{exec.log,events.jsonl}` | SYSTEM:F + BA:F + 用户:R | 同上；写失败静默（V-11） |
+| 全局包装器 | `C:\Windows\Conduit.cmd` | 仅管理员可写 | 正确（`C:\Windows` 默认 ACL） |
 | 服务对象 DACL | SCM 对象 | SY:F + BA:F + 用户:GRGX | 由 `grant_acl` 设置，成功与否**未被验证** |
-| 临时脚本（脚本模式回退路径） | `%TEMP%\AI-Root-<pid>-<nanos>.cmd` | 仅 SYSTEM | **实际是 `C:\Windows\Temp`，非独占创建**（V-08） |
+| 临时脚本（脚本模式回退路径） | `%TEMP%\Conduit-<pid>-<nanos>.cmd` | 仅 SYSTEM | **实际是 `C:\Windows\Temp`，非独占创建**（V-08） |
 
 ---
 
@@ -87,11 +87,11 @@ cmd.exe（SYSTEM 令牌）→ 任意子进程（SYSTEM）
 - **位置**：`src/service.rs::update_self()`（约 392–468）、`src/service.rs::grant_acl()`（约 241–322）、`src/main.rs` 的 `"update"` 分支（约 125–133）
 - **触发条件**：
   1. `install` 时 `grant_acl()` 主动把 `GRGX`（含 `SERVICE_START`/`SERVICE_STOP`）授予安装用户 SID；
-  2. 该用户执行 `AI-Root update <任意PE>`；
-  3. 代码停止服务 → `std::fs::copy` 覆盖 `%ProgramData%\AI-Root\AI-Root.exe` → `service.start()`。
+  2. 该用户执行 `Conduit update <任意PE>`；
+  3. 代码停止服务 → `std::fs::copy` 覆盖 `%ProgramData%\Conduit\Conduit.exe` → `service.start()`。
 - **影响**：**任意本地代码以 LocalSystem 执行**。完全绕过令牌鉴权、管道 SDDL 与策略（当前无策略）。这是本项目最严重的缺陷 —— 它使「令牌保密」这条防线变得无关紧要。
 - **现有防护的实际强度**：`is_valid_pe()` 只校验 MZ + `PE\0\0` + Machine ∈ {0x8664, 0x014C}；`file_sha256()` 把指纹**打印到 stdout**，不做任何比对。任务书 4.2 明确指出「PE 格式检查和单独打印 SHA-256 不能代替签名验证」。函数自己的文档注释也承认为「等效于 SYSTEM 代码执行」。
-- **附带问题**：目标路径来自 `deploy_dir()`，可被环境变量 `AIROOT_DEPLOY_DIR` 覆盖；不查询服务实际注册的 `ImagePath`；不校验版本、架构一致性；`.old` 回滚失败路径只在 `copy` 报错时触发，`rename` 失败会直接 `copy` 覆盖正在运行的映像（V-15）。
+- **附带问题**：目标路径来自 `deploy_dir()`，可被环境变量 `CONDUIT_DEPLOY_DIR` 覆盖；不查询服务实际注册的 `ImagePath`；不校验版本、架构一致性；`.old` 回滚失败路径只在 `copy` 报错时触发，`rename` 失败会直接 `copy` 覆盖正在运行的映像（V-15）。
 
 ### V-02 · Critical · 任意 SYSTEM Shell，无操作分级
 
@@ -135,7 +135,7 @@ cmd.exe（SYSTEM 令牌）→ 任意子进程（SYSTEM）
 
 - **位置**：`src/service.rs::update_self()`（392–468）、`src/service.rs::deploy_dir()`（28–37）
 - **实现事实**：无 `WinVerifyTrust`、无证书/发布者校验、无版本与架构一致性校验（`is_valid_pe` 接受 x86 与 x64 任意一种，也不与当前进程架构比对）。
-- **影响**：任何能通过 MZ/PE 头的文件都能被安装为 SYSTEM 服务（与 V-01 叠加）。`AIROOT_DEPLOY_DIR` 让 `update` 的写入目标脱离服务实际运行路径 —— 既是功能缺陷（更新了错误位置），也是任意目录写入原语。
+- **影响**：任何能通过 MZ/PE 头的文件都能被安装为 SYSTEM 服务（与 V-01 叠加）。`CONDUIT_DEPLOY_DIR` 让 `update` 的写入目标脱离服务实际运行路径 —— 既是功能缺陷（更新了错误位置），也是任意目录写入原语。
 
 ### V-07 · Medium · 非 UTF-8 字符边界字节切片导致 panic
 
@@ -219,7 +219,7 @@ cmd.exe（SYSTEM 令牌）→ 任意子进程（SYSTEM）
 | R-06 | 健壮 | `ACTIVE_CONNS` 上限仅在 `handle_client` 入口检查，连接建立即可占位 | 可接受；配合读超时已无泄漏 |
 | R-07 | 兼容 | `Request.command` 为必填 `String` | 改造为 `Option`，新增 `op`/`argv`，旧客户端仍可用（shell 模式降级为需确认） |
 | R-08 | 文档 | README §安全模型把「update 输入校验」列为加固手段 | 必须改写：PE 校验不构成安全边界 |
-| R-09 | 加固 | `C:\Windows\AI-Root.cmd` 包装器内容未校验 | install 时校验写入结果；已受 `C:\Windows` ACL 保护 |
+| R-09 | 加固 | `C:\Windows\Conduit.cmd` 包装器内容未校验 | install 时校验写入结果；已受 `C:\Windows` ACL 保护 |
 | R-10 | 观察 | `is_valid_pe` 允许 x86 与 x64 | 改为必须与当前进程架构一致 |
 
 ---
@@ -248,7 +248,7 @@ cmd.exe（SYSTEM 令牌）→ 任意子进程（SYSTEM）
 
 | 假设 | 为何未能验证 | 处置 |
 |---|---|---|
-| `C:\Windows\Temp` 对 `Users` 的可写性 | 需在真机用不同用户会话实测 ACL；审计环境为单管理员会话 | **不依赖该假设**：重构把临时脚本移入 `%ProgramData%\AI-Root\tmp\`（ACL 保护）+ 独占创建 |
+| `C:\Windows\Temp` 对 `Users` 的可写性 | 需在真机用不同用户会话实测 ACL；审计环境为单管理员会话 | **不依赖该假设**：重构把临时脚本移入 `%ProgramData%\Conduit\tmp\`（ACL 保护）+ 独占创建 |
 | `grant_acl` 的 `GRGX` 是否足以 `update` 全流程 | 需要真实服务生命周期（安装/停止/启动）实测 | 文档已记载「实测通过」；重构后 update 不再依赖非提权 STOP（改为策略+签名门控） |
 | WinVerifyTrust / Crypt* 在本机构建下的结构体布局 | 需实际调用已签名 PE 验证 | 在重构中以只读方式对系统已签名 exe 实测；未通过则 update 保持 **deny**（安全失败） |
 | 服务以 SYSTEM 启动时 `set_dir_acl` 的实际行为 | 需服务模式实测（审计未安装服务，避免污染主力机） | 保留现有失败自愈逻辑，并新增启动验证；**未在本机安装服务验证的部分明确标为未验证** |

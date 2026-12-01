@@ -44,22 +44,22 @@ jobs:
         shell: pwsh
         run: |
           # 产物目录: 未设 CARGO_TARGET_DIR 时, 两个构建脚本都落仓库内 target\
-          $exe = Join-Path $env:GITHUB_WORKSPACE "target\x86_64-pc-windows-msvc\release\AI-Root.exe"
+          $exe = Join-Path $env:GITHUB_WORKSPACE "target\x86_64-pc-windows-msvc\release\Conduit.exe"
           if (-not (Test-Path $exe)) { throw "构建产物不存在: $exe" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item $exe dist\AI-Root.exe
+          Copy-Item $exe dist\Conduit.exe
           # 附带安装所需的辅助脚本与资源(若存在)
           foreach ($f in @("build.ps1", "build.sh", "README.md")) {
             if (Test-Path $f) { Copy-Item $f dist\ }
           }
           Get-ChildItem dist | Format-Table Name, Length
           # 输出产物 SHA256, 供下载后校验
-          (Get-FileHash dist\AI-Root.exe -Algorithm SHA256).Hash
+          (Get-FileHash dist\Conduit.exe -Algorithm SHA256).Hash
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AI-Root-windows-x64
+          name: Conduit-windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30

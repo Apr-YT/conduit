@@ -1,9 +1,9 @@
 [package]
-name = "AI-Root"
-version = "1.4.2"
+name = "Conduit"
+version = "1.5.0"
 edition = "2021"
-description = "AI-Root —— 以 LocalSystem 运行的提权命令中继（命名管道 IPC + 共享令牌鉴权）"
-default-run = "AI-Root"
+description = "Conduit —— 以 LocalSystem 运行的提权命令中继（命名管道 IPC + 共享令牌鉴权）"
+default-run = "Conduit"
 
 # 依赖说明（均为主流开源方案）：
 # - windows-service : Windows 服务注册与控制框架 (https://crates.io/crates/windows-service)
@@ -27,7 +27,7 @@ sha2 = "0.10"
 # https://github.com/toml-rs/toml
 toml = "0.8"
 
-# 说明：嵌入 Windows 资源（应用图标 assets/AI-Root.ico）由 build.rs **直接调用**
+# 说明：嵌入 Windows 资源（应用图标 assets/Conduit.ico）由 build.rs **直接调用**
 # rc.exe(msvc) / windres(gnu) 完成，不依赖 embed-resource crate。
 # 原因：embed-resource 2.x 按「编译 build script 的 host」选模块，而非按 cargo
 # --target 指定的目标 —— 在「msvc host + gnu target」的 cross-compile 场景下

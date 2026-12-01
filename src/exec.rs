@@ -169,6 +169,307 @@ pub fn run_argv(
     run_child(builder, timeout_ms)
 }
 
+/// 生成可读、按时间可排序的作业 ID。
+fn new_job_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}-{}", now.as_secs(), now.subsec_millis())
+}
+
+fn jobs_dir() -> std::path::PathBuf {
+    crate::common::data_dir().join("jobs")
+}
+
+/// 后台执行 argv：立即返回作业 ID，输出写入 `%ProgramData%\Conduit\jobs\<id>.out|.err`。
+///
+/// 用于超过 `run --timeout` 上限（10 分钟）的活儿：编译、大文件复制、压缩虚拟磁盘。
+/// 作业本身仍在服务的 kill-on-close Job 里，服务退出时会被一起收拾。
+pub fn spawn_background(
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+) -> Result<String, String> {
+    let exe = resolve_program(program)?;
+    if let Some(c) = cwd {
+        if !std::path::Path::new(c).is_dir() {
+            return Err(format!("工作目录不存在或不是目录: {c}"));
+        }
+    }
+    let mut builder = Command::new(&exe);
+    builder.args(args);
+    if let Some(c) = cwd {
+        builder.current_dir(c);
+    }
+    spawn_background_builder(builder)
+}
+
+/// 后台执行 shell 字符串（`cmd /C`）。
+pub fn spawn_background_shell(command: &str, cwd: Option<&str>) -> Result<String, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("命令不能为空".into());
+    }
+    let mut builder = Command::new("cmd");
+    builder.raw_arg(format!("/C {trimmed}"));
+    if let Some(c) = cwd {
+        builder.current_dir(c);
+    }
+    spawn_background_builder(builder)
+}
+
+fn spawn_background_builder(mut builder: Command) -> Result<String, String> {
+    let dir = jobs_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建作业目录失败: {e}"))?;
+    let id = new_job_id();
+    let out_path = dir.join(format!("{id}.out"));
+    let err_path = dir.join(format!("{id}.err"));
+    let out = std::fs::File::create(&out_path).map_err(|e| format!("创建输出文件失败: {e}"))?;
+    let err = std::fs::File::create(&err_path).map_err(|e| format!("创建错误文件失败: {e}"))?;
+    builder.stdout(Stdio::from(out));
+    builder.stderr(Stdio::from(err));
+    builder.stdin(Stdio::null());
+
+    let mut child = builder
+        .spawn()
+        .map_err(|e| format!("启动后台作业失败: {e}"))?;
+    let pid = child.id();
+    let status_path = dir.join(format!("{id}.json"));
+    let record = serde_json::json!({
+        "id": id,
+        "pid": pid,
+        "state": "running",
+        "started": crate::common::now_str(),
+    });
+    let _ = std::fs::write(
+        &status_path,
+        serde_json::to_vec_pretty(&record).unwrap_or_default(),
+    );
+
+    let id_for_thread = id.clone();
+    std::thread::spawn(move || {
+        let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        let record = serde_json::json!({
+            "id": id_for_thread,
+            "pid": pid,
+            "state": "finished",
+            "exit_code": code,
+            "finished": crate::common::now_str(),
+        });
+        let _ = std::fs::write(
+            dir.join(format!("{id_for_thread}.json")),
+            serde_json::to_vec_pretty(&record).unwrap_or_default(),
+        );
+    });
+    Ok(id)
+}
+
+/// 启用本进程 token 上的一个特权（已启用时是无副作用的幂等操作）。
+///
+/// `CreateProcessAsUser` 需要 `SeAssignPrimaryTokenPrivilege`：LocalSystem 的
+/// token 里本来就有这个特权，但默认处于 disabled，不显式启用会得到 Win32 错误 5。
+fn enable_privilege(name: &str) -> bool {
+    use crate::winapi_raw as w;
+    use std::ptr;
+
+    unsafe {
+        let mut token: w::HANDLE = ptr::null_mut();
+        if w::OpenProcessToken(
+            w::GetCurrentProcess(),
+            w::TOKEN_ADJUST_PRIVILEGES | w::TOKEN_QUERY,
+            &mut token,
+        ) == 0
+            || token.is_null()
+        {
+            return false;
+        }
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut luid = w::LUID::default();
+        if w::LookupPrivilegeValueW(ptr::null(), wide.as_ptr(), &mut luid) == 0 {
+            w::CloseHandle(token);
+            return false;
+        }
+        let tp = w::TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [w::LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: w::SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let ok = w::AdjustTokenPrivileges(
+            token,
+            0,
+            &tp,
+            std::mem::size_of::<w::TOKEN_PRIVILEGES>() as u32,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        w::CloseHandle(token);
+        ok != 0
+    }
+}
+
+/// 以调用方（发起请求的普通用户）身份执行一条命令。
+///
+/// **已弃用于实际路径**：`exec --as-user` 现在由客户端在本地直接执行
+/// （见 `main::run_as_user_local`）。原因见下：
+///
+/// 中继是 SYSTEM，要"降"到用户身份必须复制调用方 token 再 `CreateProcessAsUser`，
+/// 这条链在 token 授权不足时会以 ACCESS_DENIED(5) 失败，而失败条件取决于发起请求
+/// 的进程（DACL 裁剪程度不同），实测表现为时好时坏，错误码也没有更细的线索。
+/// 客户端本来就是这个用户，本地直跑既准确又稳定。
+///
+/// 保留此实现作为「服务端必须代为执行」场景的参考，但服务端分支已不再调用它。
+#[allow(dead_code)]
+pub fn run_as_user(
+    caller_pid: u32,
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    timeout_ms: u64,
+) -> ExecResult {
+    use crate::winapi_raw as w;
+    use std::ptr;
+
+    let _exe = match resolve_program(program) {
+        Ok(p) => p,
+        Err(e) => return ExecResult::error(e),
+    };
+    if let Some(c) = cwd {
+        if !std::path::Path::new(c).is_dir() {
+            return ExecResult::error(format!("工作目录不存在或不是目录: {c}"));
+        }
+    }
+    let self_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return ExecResult::error(format!("取自身路径失败: {e}")),
+    };
+    let _ = &self_exe;
+    // 输出必须落在「SYSTEM 能读、调用方用户也能写」的位置：
+    // jobs 目录属于受 ACL 保护的 ProgramData，用户身份写不进去，会静默得到空输出。
+    // 用 Public 目录（Everyone 可写），服务端随后读走并删除。
+    let public = std::env::var_os("PUBLIC")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Users\Public"));
+    let id = new_job_id();
+    let out_path = public.join(format!("CONDUIT-asu-{id}.out"));
+
+    // 助手不能直接用部署目录里的 exe：那里对安装用户只有 (R)、**没有执行权限**，
+    // CreateProcessAsUser 会以 ACCESS_DENIED(5) 失败 —— 且只在「用户确实没执行权」
+    // 时出现，看起来像随机。复制一份到 Public（用户可写可执行），跑完即删；
+    // 这样保住 argv 的参数语义，也不必为了它去放宽数据目录的 ACL。
+    let helper = public.join(format!("CONDUIT-helper-{id}.exe"));
+    if let Err(e) = std::fs::copy(&self_exe, &helper) {
+        return ExecResult::error(format!("复制助手二进制失败: {e}"));
+    }
+
+    unsafe {
+        // 先启用 CreateProcessAsUser 所需的特权（幂等；失败不致命，下面会给出具体错误码）
+        let pr_assign = enable_privilege("SeAssignPrimaryTokenPrivilege");
+        let pr_quota = enable_privilege("SeIncreaseQuotaPrivilege");
+
+        let hproc = w::OpenProcess(w::PROCESS_QUERY_LIMITED_INFORMATION, 0, caller_pid);
+        if hproc.is_null() {
+            return ExecResult::error(format!("无法打开调用方进程 {caller_pid}"));
+        }
+        let mut raw_token: w::HANDLE = ptr::null_mut();
+        let ok = w::OpenProcessToken(hproc, w::TOKEN_DUPLICATE | w::TOKEN_QUERY, &mut raw_token);
+        w::CloseHandle(hproc);
+        if ok == 0 || raw_token.is_null() {
+            return ExecResult::error("无法获取调用方 token".into());
+        }
+        let mut primary: w::HANDLE = ptr::null_mut();
+        // 用 MAXIMUM_ALLOWED 而不是 TOKEN_ALL_ACCESS：后者对调用方 token 的请求
+        // 会被其 DACL 静默裁剪（不报错，但拿不到 TOKEN_ASSIGN_PRIMARY），
+        // 随后 CreateProcessAsUser 以 ACCESS_DENIED(5) 失败。
+        let ok = w::DuplicateTokenEx(
+            raw_token,
+            w::MAXIMUM_ALLOWED,
+            ptr::null_mut(),
+            w::SecurityImpersonation,
+            w::TokenPrimary,
+            &mut primary,
+        );
+        w::CloseHandle(raw_token);
+        if ok == 0 || primary.is_null() {
+            return ExecResult::error(
+                "复制调用方 token 失败（需要 SeAssignPrimaryTokenPrivilege）".into(),
+            );
+        }
+
+        let mut env_block: *mut std::ffi::c_void = ptr::null_mut();
+        let env_ok = w::CreateEnvironmentBlock(&mut env_block, primary, 0) != 0;
+
+        let mut cmdline = format!(
+            "\"{}\" __as-user-run \"{}\" \"{}\"",
+            helper.display(),
+            out_path.display(),
+            cwd.unwrap_or("-"),
+        );
+        for piece in std::iter::once(program).chain(args.iter().map(|s| s.as_str())) {
+            cmdline.push(' ');
+            cmdline.push('"');
+            cmdline.push_str(&piece.replace('"', "\\\""));
+            cmdline.push('"');
+        }
+        let mut wide_cmd: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+        let app: Vec<u16> = helper
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let si = w::STARTUPINFOW::default();
+        let mut pi = w::PROCESS_INFORMATION::default();
+        let ok = w::CreateProcessAsUserW(
+            primary,
+            app.as_ptr(),
+            wide_cmd.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+            w::CREATE_UNICODE_ENVIRONMENT | w::CREATE_NO_WINDOW,
+            env_block,
+            ptr::null(),
+            &si,
+            &mut pi,
+        );
+        if env_ok {
+            w::DestroyEnvironmentBlock(env_block);
+        }
+        w::CloseHandle(primary);
+        if ok == 0 {
+            return ExecResult::error(format!(
+                "以调用方身份创建进程失败（Win32 错误 {}；caller_pid={caller_pid}，特权 SeAssign={pr_assign} SeQuota={pr_quota}，env_ok={env_ok}）",
+                w::GetLastError()
+            ));
+        }
+
+        let wait = w::WaitForSingleObject(pi.hProcess, timeout_ms as u32);
+        let mut code: u32 = 0;
+        w::GetExitCodeProcess(pi.hProcess, &mut code);
+        let timed_out = wait == w::WAIT_TIMEOUT_VALUE;
+        if timed_out {
+            w::TerminateProcess(pi.hProcess, 1);
+        }
+        w::CloseHandle(pi.hThread);
+        w::CloseHandle(pi.hProcess);
+
+        let bytes = std::fs::read(&out_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(&helper);
+        ExecResult {
+            exit_code: if timed_out { -1 } else { code as i32 },
+            stdout: decode_output(&bytes),
+            stderr: String::new(),
+            timed_out,
+            error: None,
+            truncated: false,
+        }
+    }
+}
+
 /// **传统 shell 执行**：`cmd /C <command>`（以 SYSTEM 运行，因此是 SYSTEM shell）。
 ///
 /// ⚠ 安全定位：本函数是「需要人工确认」的路径。此处的 `dangerous_patterns`
@@ -207,7 +508,7 @@ pub fn run_command(command: &str, cwd: Option<&str>, timeout_ms: u64) -> ExecRes
     // 只有首段送达 pnputil。故在交给 cmd 前对 `^`/`&` 做 `^` 转义为字面量。
     // 代价：`^`/`&` 仅在**引号外**被转义为字面量，故**引号外**的 `&` 与 `&&` 串联**全部失效**（退化为字面 `&`/`&`）；
     // 仅 `|`/`<`/`>`/`()` 运算符语义保留。需要 `&`/`&&` 串联请改用多行脚本模式（命令含 `\n`、
-    // 或 `AI-Root run --file <脚本>` / `AI-Root run --stdin`）。
+    // 或 `Conduit run --file <脚本>` / `Conduit run --stdin`）。
     // 引号内的 `&`/`^` 不做转义：cmd 引号内 `^` 非转义符，盲目加 `^` 会把 `&` 变成字面 `^&` 破坏内容。
     let escaped = escape_cmd_meta(command);
     builder.raw_arg("/C").raw_arg(&escaped);
@@ -301,8 +602,8 @@ fn run_script(script: &str, cwd: Option<&str>, timeout_ms: u64) -> ExecResult {
 /// 文件方案（回退）：脚本写入**受 ACL 保护的私有临时目录**后执行。
 ///
 /// 双文件结构（实测验证）：
-/// - 本体 `AI-Root-<rand>.cmd`：脚本内容，UTF-8 + CRLF（见 `encode_script`）。
-/// - 包装 `AI-Root-<rand>.wrap.cmd`：**纯 ASCII**，内容为
+/// - 本体 `Conduit-<rand>.cmd`：脚本内容，UTF-8 + CRLF（见 `encode_script`）。
+/// - 包装 `Conduit-<rand>.wrap.cmd`：**纯 ASCII**，内容为
 ///   `@echo off` / `chcp 65001 >nul` / `call "<本体路径>"`。
 ///
 /// 原理：cmd 顶层批处理存在「预读缓冲」怪癖——`chcp` 生效前的行已按旧代码页读入，
@@ -315,7 +616,7 @@ fn run_script(script: &str, cwd: Option<&str>, timeout_ms: u64) -> ExecResult {
 ///   该目录对普通用户可创建文件。原实现用「pid + 纳秒」命名 + 覆盖式写入，
 ///   在「写文件」与「cmd 读取」之间存在可被竞争替换的窗口（TOCTOU）。
 ///   现在改为：
-///     1) 目录 = `%ProgramData%\AI-Root\tmp\`（ACL：SYSTEM:F / Admins:F / 用户:R，用户不可写）
+///     1) 目录 = `%ProgramData%\Conduit\tmp\`（ACL：SYSTEM:F / Admins:F / 用户:R，用户不可写）
 ///     2) 文件名 = 16 字节加密随机 hex（不可预测）
 ///     3) 独占创建 `create_new(true)`（已存在即失败，绝不覆盖他人文件）
 fn run_script_file(script: &str, cwd: Option<&str>, timeout_ms: u64) -> ExecResult {
@@ -324,8 +625,8 @@ fn run_script_file(script: &str, cwd: Option<&str>, timeout_ms: u64) -> ExecResu
 
 /// `run_script_file` 的可测试内核：临时目录由调用方注入。
 ///
-/// 分离原因：测试不能污染真实的 `%ProgramData%\AI-Root\tmp`，
-/// 也不应为了测试去改 `AIROOT_DATA_DIR`（那是进程级变量，会与端到端测试互相干扰）。
+/// 分离原因：测试不能污染真实的 `%ProgramData%\Conduit\tmp`，
+/// 也不应为了测试去改 `CONDUIT_DATA_DIR`（那是进程级变量，会与端到端测试互相干扰）。
 fn run_script_file_in(
     dir: &std::path::Path,
     script: &str,
@@ -343,8 +644,8 @@ fn run_script_file_in(
         rand::thread_rng().fill(&mut b);
         b.iter().map(|x| format!("{x:02x}")).collect()
     };
-    let tmp = dir.join(format!("AI-Root-{token}.cmd"));
-    let wrap = dir.join(format!("AI-Root-{token}.wrap.cmd"));
+    let tmp = dir.join(format!("Conduit-{token}.cmd"));
+    let wrap = dir.join(format!("Conduit-{token}.wrap.cmd"));
 
     // 本体：脚本内容（UTF-8 + CRLF），独占创建
     let bytes = encode_script(script);
@@ -736,9 +1037,15 @@ fn escape_cmd_meta(cmd: &str) -> String {
 /// 多字节序列」才直接采用（即纯 ASCII）；含多字节序列时按系统 OEM 代码页解码，
 /// 因为 cmd 内建命令（dir/ver/systeminfo 等）的多字节输出实质上都是 OEM 编码。
 /// 纯 ASCII 情形（pnputil/whoami/sc/ver 等）两种解码结果一致，不受影响。
-fn decode_output(bytes: &[u8]) -> String {
+pub fn decode_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
+    }
+    // 0) UTF-16 必须先于 ASCII 判定：`H\0e\0l\0l\0o\0` 的每个字节都小于 0x80，
+    //    会被 is_ascii() 判为 ASCII，直接返回一串含 NUL 的「文本」。
+    //    WSL、部分 Windows 自带工具（reg/where 的某些分支）就是这种输出。
+    if let Some(s) = decode_utf16_if_obvious(bytes) {
+        return s;
     }
     // 1) 纯 ASCII：UTF-8 与 OEM 解码结果相同，直接采用（最常见路径，零额外开销）
     if bytes.is_ascii() {
@@ -765,6 +1072,51 @@ fn looks_like_text(s: &str) -> bool {
     !s.chars().any(|c| {
         (c.is_control() && c != '\r' && c != '\n' && c != '\t') || c == '\u{FFFD}'
     })
+}
+
+/// 识别 UTF-16 输出并解码；不像 UTF-16 时返回 `None`，交回原有启发式。
+///
+/// 判据分两级：带 BOM（`FF FE` / `FE FF`）直接按对应端序解码；
+/// 无 BOM 时要求「偶数长度 + 奇数位字节过半为 0」——这是 ASCII 文本以
+/// UTF-16LE 表示时的稳定特征（`W\0S\0L\0`），而真正的 GBK/UTF-8 输出
+/// 不会呈现这种分布。
+fn decode_utf16_if_obvious(bytes: &[u8]) -> Option<String> {
+    let (little_endian, body): (bool, &[u8]) = if bytes.starts_with(&[0xFF, 0xFE]) {
+        (true, &bytes[2..])
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        (false, &bytes[2..])
+    } else {
+        if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+            return None;
+        }
+        let half = bytes.len() / 2;
+        let zeros = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+        if zeros * 2 <= half {
+            return None;
+        }
+        (true, bytes)
+    };
+    if !body.len().is_multiple_of(2) || body.is_empty() {
+        return None;
+    }
+    let units: Vec<u16> = body
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes(*c)
+            } else {
+                u16::from_be_bytes(*c)
+            }
+        })
+        .collect();
+    let s = String::from_utf16_lossy(&units);
+    if looks_like_text(&s) {
+        Some(s)
+    } else {
+        None
+    }
 }
 
 /// 按指定代码页把多字节原始字节解码为 UTF-16 → Rust String（lossy 兜底）。
@@ -816,6 +1168,41 @@ fn encode_script(s: &str) -> Vec<u8> {
 mod tests {
     use super::{escape_cmd_meta, run_argv, run_command, run_script_file_in, truncate_utf8};
     use std::os::windows::io::AsRawHandle;
+
+    // ---------- 输出编码（UTF-16 / GBK / UTF-8）----------
+
+    /// WSL 这类程序直接吐 UTF-16LE，按 OEM 解会得到「W S L 空格」插空乱码。
+    #[test]
+    fn utf16le_with_bom_is_decoded() {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "WSL 版本: 3.0.5".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(super::decode_output(&bytes), "WSL 版本: 3.0.5");
+    }
+
+    /// 无 BOM 的 UTF-16LE：靠「奇数位大量为 0」识别。
+    #[test]
+    fn utf16le_without_bom_is_decoded() {
+        let text = "Hello";
+        let mut bytes = Vec::new();
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(super::decode_output(&bytes), text);
+    }
+
+    /// GBK 字节不能被 UTF-16 启发式误判成两两成对的双字节文本。
+    #[test]
+    fn gbk_is_not_misdetected_as_utf16() {
+        // 「中文测试」的 GBK 编码
+        let gbk = [0xD6, 0xD0, 0xCE, 0xC4, 0xB2, 0xE2, 0xCA, 0xD4];
+        let out = super::decode_output(&gbk);
+        assert!(!out.is_empty());
+        assert!(out.chars().all(|c| !c.is_control()));
+        // 解出来不该是那种每隔一个字符插空的样子
+        assert!(!out.chars().any(|c| c == '\u{0}'));
+    }
 
     // ---------- 子进程生命周期绑定（AR-U3 回归）----------
 
@@ -930,7 +1317,7 @@ mod tests {
     /// 本测试真实驱动脚本执行，断言不 panic 且退出码正确。
     #[test]
     fn chinese_output_with_nonzero_exit_does_not_panic() {
-        let dir = std::env::temp_dir().join(format!("airoot-exec-utf8-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("CONDUIT-exec-utf8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // 多行脚本 → 走脚本模式；输出 100 个汉字（300 字节，跨过 200 边界）后 exit 1
         let script = format!("echo {}\nexit 1", "中".repeat(100));
@@ -943,7 +1330,7 @@ mod tests {
 
     #[test]
     fn script_temp_files_are_cleaned_up() {
-        let dir = std::env::temp_dir().join(format!("airoot-exec-clean-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("CONDUIT-exec-clean-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let r = run_script_file_in(&dir, "echo hi", None, 20_000);
         assert_eq!(r.exit_code, 0);
@@ -988,7 +1375,7 @@ mod tests {
             20_000,
         );
         // cmd 作为程序本身仍会解析自己的参数（这是 cmd 的语义），
-        // 但 AI-Root 这一层没有做字符串拼接 —— 参数边界由 CreateProcess 保证。
+        // 但 Conduit 这一层没有做字符串拼接 —— 参数边界由 CreateProcess 保证。
         // 此处只要不 panic、能完成执行即可。
         assert!(r.error.is_none() || r.exit_code != 0);
     }
@@ -1028,9 +1415,9 @@ mod tests {
 
     #[test]
     fn shell_mode_still_works() {
-        let r = run_command("echo AIROOT_SHELL_OK", None, 20_000);
+        let r = run_command("echo CONDUIT_SHELL_OK", None, 20_000);
         assert_eq!(r.exit_code, 0);
-        assert!(r.stdout.contains("AIROOT_SHELL_OK"));
+        assert!(r.stdout.contains("CONDUIT_SHELL_OK"));
     }
 
     #[test]

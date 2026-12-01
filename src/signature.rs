@@ -4,7 +4,7 @@
 //!
 //! 改造前 `service::update_self()` 的安全防护只有两条：PE 头校验 + 把 SHA-256
 //! 打印到 stdout。这在安全上是零 —— 攻击者当然能构造一个带正确 MZ/PE 头的恶意
-//! 二进制，而打印指纹没有任何比对动作。结果是「任何能执行 `AI-Root update`
+//! 二进制，而打印指纹没有任何比对动作。结果是「任何能执行 `Conduit update`
 //! 的人都能把任意代码变成 LocalSystem 服务」。
 //!
 //! 本模块提供两道判定：
@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn sha256_matches_known_vector() {
         // 空文件 SHA-256 是公开固定值：e3b0c442...b855
-        let dir = std::env::temp_dir().join(format!("airoot-sig-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("CONDUIT-sig-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("empty.bin");
@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn unsigned_temp_file_is_not_acceptable() {
         // 未签名的普通文件必须判为不可接受（信任链失败）
-        let dir = std::env::temp_dir().join(format!("airoot-sig2-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("CONDUIT-sig2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("plain.bin");

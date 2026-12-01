@@ -435,6 +435,8 @@ extern "system" {
     ) -> BOOL;
     pub fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
     pub fn GetCurrentProcess() -> HANDLE;
+    /// 只有测试会调（断言子进程确实被塞进了 Job），非测试构建下未使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn IsProcessInJob(ProcessHandle: HANDLE, JobHandle: HANDLE, Result: *mut BOOL) -> BOOL;
 }
 
@@ -486,5 +488,156 @@ extern "system" {
         FileInformationClass: i32,
         lpFileInformation: *mut c_void,
         dwBufferSize: u32,
+    ) -> BOOL;
+}
+
+// ============================================================
+// 以调用方身份创建进程（`--as-user`）
+//
+// 服务本体是 SYSTEM，但有些操作必须以「发起请求的那个用户」身份跑：
+// WSL 会直接拒绝 SYSTEM（WSL_E_LOCAL_SYSTEM_NOT_SUPPORTED），用户级配置
+// 与 GUI 程序也依赖各自的 profile 与环境变量。
+// ============================================================
+
+pub const TOKEN_DUPLICATE: u32 = 0x0002;
+/// 故意不使用：`DuplicateTokenEx` 请求 `TOKEN_ALL_ACCESS` 会被调用方 token 的
+/// DACL **静默裁剪**，拿不到 `TOKEN_ASSIGN_PRIMARY`，且裁剪幅度随发起进程变化，
+/// 表现为「时好时坏」（CHANGELOG 1.5.0）。保留常量与这条说明，防止有人改回去。
+#[allow(dead_code)]
+pub const TOKEN_ALL_ACCESS: u32 = 0x000F_01FF;
+pub const SecurityImpersonation: u32 = 2;
+pub const TokenPrimary: u32 = 1;
+pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+pub const WAIT_TIMEOUT_VALUE: u32 = 0x0000_0102;
+
+#[repr(C)]
+pub struct STARTUPINFOW {
+    pub cb: u32,
+    pub lpReserved: *mut u16,
+    pub lpDesktop: *mut u16,
+    pub lpTitle: *mut u16,
+    pub dwX: u32,
+    pub dwY: u32,
+    pub dwXSize: u32,
+    pub dwYSize: u32,
+    pub dwXCountChars: u32,
+    pub dwYCountChars: u32,
+    pub dwFillAttribute: u32,
+    pub dwFlags: u32,
+    pub wShowWindow: u16,
+    pub cbReserved2: u16,
+    pub lpReserved2: *mut u8,
+    pub hStdInput: HANDLE,
+    pub hStdOutput: HANDLE,
+    pub hStdError: HANDLE,
+}
+
+impl Default for STARTUPINFOW {
+    fn default() -> Self {
+        STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpReserved: std::ptr::null_mut(),
+            lpDesktop: std::ptr::null_mut(),
+            lpTitle: std::ptr::null_mut(),
+            dwX: 0,
+            dwY: 0,
+            dwXSize: 0,
+            dwYSize: 0,
+            dwXCountChars: 0,
+            dwYCountChars: 0,
+            dwFillAttribute: 0,
+            dwFlags: 0,
+            wShowWindow: 0,
+            cbReserved2: 0,
+            lpReserved2: std::ptr::null_mut(),
+            hStdInput: std::ptr::null_mut(),
+            hStdOutput: std::ptr::null_mut(),
+            hStdError: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct PROCESS_INFORMATION {
+    pub hProcess: HANDLE,
+    pub hThread: HANDLE,
+    pub dwProcessId: u32,
+    pub dwThreadId: u32,
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn DuplicateTokenEx(
+        hExistingToken: HANDLE,
+        dwDesiredAccess: u32,
+        lpTokenAttributes: *mut c_void,
+        ImpersonationLevel: u32,
+        TokenType: u32,
+        phNewToken: *mut HANDLE,
+    ) -> BOOL;
+    pub fn CreateProcessAsUserW(
+        hToken: HANDLE,
+        lpApplicationName: PCWSTR,
+        lpCommandLine: *mut u16,
+        lpProcessAttributes: *mut c_void,
+        lpThreadAttributes: *mut c_void,
+        bInheritHandles: BOOL,
+        dwCreationFlags: u32,
+        lpEnvironment: *mut c_void,
+        lpCurrentDirectory: PCWSTR,
+        lpStartupInfo: *const STARTUPINFOW,
+        lpProcessInformation: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
+    pub fn CreateEnvironmentBlock(
+        lpEnvironment: *mut *mut c_void,
+        hToken: HANDLE,
+        bInherit: BOOL,
+    ) -> BOOL;
+    pub fn DestroyEnvironmentBlock(lpEnvironment: *mut c_void) -> BOOL;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut u32) -> BOOL;
+    pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
+}
+
+// ---- 特权启用（CreateProcessAsUser 需要 SeAssignPrimaryTokenPrivilege）----
+pub const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+pub const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LUID {
+    pub LowPart: u32,
+    pub HighPart: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LUID_AND_ATTRIBUTES {
+    pub Luid: LUID,
+    pub Attributes: u32,
+}
+
+#[repr(C)]
+pub struct TOKEN_PRIVILEGES {
+    pub PrivilegeCount: u32,
+    pub Privileges: [LUID_AND_ATTRIBUTES; 1],
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn LookupPrivilegeValueW(lpSystemName: PCWSTR, lpName: PCWSTR, lpLuid: *mut LUID) -> BOOL;
+    pub fn AdjustTokenPrivileges(
+        hToken: HANDLE,
+        DisableAllPrivileges: BOOL,
+        NewState: *const TOKEN_PRIVILEGES,
+        BufferLength: u32,
+        PreviousState: *mut c_void,
+        ReturnLength: *mut u32,
     ) -> BOOL;
 }

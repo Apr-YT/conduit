@@ -1,6 +1,6 @@
 # 系统维护类规则（示例）
 #
-# 位置：%ProgramData%\AI-Root\rules.d\20-services.toml
+# 位置：%ProgramData%\Conduit\rules.d\20-services.toml
 #
 # 这一组刻意写成「确认」而不是「允许」：服务/网络/注册表类操作影响面大，
 # 即使日常高频，也不建议默认自动执行 —— 想要免确认就明确写在这里，

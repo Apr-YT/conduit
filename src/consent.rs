@@ -16,7 +16,7 @@
 //! ```text
 //! 第 1 次请求 → 判定 confirm → 生成 <rid>.req.json（含参数哈希）→ 立刻返回
 //!              { ok:false, decision:"confirm", confirmation_id:"<rid>" }
-//! 用户        → AI-Root approve <rid>   （管理员终端；写 <rid>.approved，内容=哈希）
+//! 用户        → Conduit approve <rid>   （管理员终端；写 <rid>.approved，内容=哈希）
 //! 第 2 次请求 → 同样的命令 → 重算出同样的哈希 → 扫到匹配的 .approved
 //!              → 一次性消费（删文件）→ 执行
 //! ```
@@ -95,7 +95,7 @@ fn new_id() -> String {
 pub fn request_hash_for(action: &Action<'_>) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"AIROOT-BIND-v2|");
+    h.update(b"CONDUIT-BIND-v2|");
     h.update(action.op_kind().as_str().as_bytes());
     h.update(b"|");
     h.update(action.binding_material());
@@ -134,7 +134,7 @@ pub fn create(
         caller_pid,
         op: action.op_kind().as_str().to_string(),
         target: target.map(|s| s.to_string()),
-        // 落盘即脱敏：pending\*.req.json 会被 `AI-Root pending` / `approve` 原样打印，
+        // 落盘即脱敏：pending\*.req.json 会被 `Conduit pending` / `approve` 原样打印，
         // 且安装用户对该目录可读。明文口令（-pSecret / URL 内嵌凭据）不该出现在这里。
         params: crate::common::redact(&action.describe()),
         request_hash: hash,
@@ -319,7 +319,7 @@ mod tests {
     use crate::policy::OpKind;
 
     fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("airoot-consent-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("CONDUIT-consent-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

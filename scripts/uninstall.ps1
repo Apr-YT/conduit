@@ -8,10 +8,10 @@
 #   ... -File scripts\uninstall.ps1 -Force          # 跳过交互确认
 #
 # 边界（与 src/service.rs::uninstall 的实现一致）:
-#   删除: 服务注册、AI-Root.exe(.old/.new)、state\tmp、state\pending、
-#         state\enabled.flag、secrets\token.txt、state\sid.txt、C:\Windows\AI-Root.cmd
+#   删除: 服务注册、Conduit.exe(.old/.new)、state\tmp、state\pending、
+#         state\enabled.flag、secrets\token.txt、state\sid.txt、C:\Windows\Conduit.cmd
 #   保留: policy.toml、rules.d\、logs\、state\policy.initialized、
-#         %LOCALAPPDATA%\AI-Root\user.toml
+#         %LOCALAPPDATA%\Conduit\user.toml
 #   -Purge 才会连同上述保留项一起删除（且默认先备份）。
 #
 # 为什么默认备份: 卸载最容易出的事故不是「删不掉」，而是「本想重装却丢了
@@ -25,7 +25,7 @@ param(
     # 不备份（默认会备份配置与日志）
     [switch]$NoBackup,
 
-    # 备份目录；默认 %ProgramData%\AI-Root-backup-<时间戳>
+    # 备份目录；默认 %ProgramData%\Conduit-backup-<时间戳>
     [string]$BackupDir = "",
 
     # 只显示将发生什么，不执行任何变更（不需要管理员）
@@ -40,33 +40,33 @@ $ErrorActionPreference = "Continue"
 
 # -WhatIf 必须真的生效。
 #
-# 本脚本声明了 SupportsShouldProcess，但写操作分散在「备份 / 调 AI-Root uninstall /
+# 本脚本声明了 SupportsShouldProcess，但写操作分散在「备份 / 调 Conduit uninstall /
 # -Purge 删除」三处，逐处调用 $PSCmdlet.ShouldProcess 很容易漏掉一处 ——
 # 而漏掉一处就意味着：用户以为加了 -WhatIf 是演练，实际却真的删了东西。
 # 因此统一在入口把 -WhatIf 折叠成 -DryRun，保证「只要带上就绝不落盘」。
 if ($WhatIfPreference) { $DryRun = $true }
 
 $repoRoot = Get-RepoRoot
-$dataDir = Join-Path $env:ProgramData "AI-Root"
-$userDir = Join-Path $env:LOCALAPPDATA "AI-Root"
+$dataDir = Join-Path $env:ProgramData "Conduit"
+$userDir = Join-Path $env:LOCALAPPDATA "Conduit"
 
 # ------------------------------------------------------------
 # 1. 清点
 # ------------------------------------------------------------
-$svc = Get-AiRootServiceState
-$found = Find-AiRootExe -RepoRoot $repoRoot
+$svc = Get-ConduitServiceState
+$found = Find-ConduitExe -RepoRoot $repoRoot
 
 $deleteTargets = @()
 $keepTargets = @()
 
-if ($svc.Exists) { $deleteTargets += "服务注册: AI-Root（当前 $($svc.State)）" }
+if ($svc.Exists) { $deleteTargets += "服务注册: Conduit（当前 $($svc.State)）" }
 # 只有**部署目录内**的 exe 才属于安装内容。
-# 构建产物（target\ 或 %LOCALAPPDATA%\AI-Root\build-target）是用户的编译结果，
+# 构建产物（target\ 或 %LOCALAPPDATA%\Conduit\build-target）是用户的编译结果，
 # 卸载绝不能删 —— 删了下次还得从头编译，且完全超出「卸载服务」的语义。
 if ($found.Path -and ($found.Path -like "$dataDir\*")) {
     $deleteTargets += "程序文件: $($found.Path)"
 }
-foreach ($n in @("AI-Root.exe", "AI-Root.exe.old", "AI-Root.exe.new")) {
+foreach ($n in @("Conduit.exe", "Conduit.exe.old", "Conduit.exe.new")) {
     $p = Join-Path $dataDir $n
     if (Test-Path $p) { $deleteTargets += "程序文件: $p" }
 }
@@ -78,7 +78,7 @@ foreach ($n in @("state\tmp", "state\pending")) {
     $p = Join-Path $dataDir $n
     if (Test-Path $p) { $deleteTargets += "运行期残留: $p" }
 }
-if (Test-Path "C:\Windows\AI-Root.cmd") { $deleteTargets += "全局包装器: C:\Windows\AI-Root.cmd" }
+if (Test-Path "C:\Windows\Conduit.cmd") { $deleteTargets += "全局包装器: C:\Windows\Conduit.cmd" }
 
 foreach ($p in @(
     (Join-Path $dataDir "policy.toml"),
@@ -94,7 +94,7 @@ foreach ($p in @(
 }
 
 Write-Host ""
-Write-Host "=== AI-Root 卸载清单 ===" -ForegroundColor Cyan
+Write-Host "=== Conduit 卸载清单 ===" -ForegroundColor Cyan
 
 if ($deleteTargets.Count -eq 0 -and $keepTargets.Count -eq 0) {
     Write-Host "  未发现已安装的服务或数据，无需卸载。" -ForegroundColor Green
@@ -119,7 +119,7 @@ if ($DryRun) {
     Write-Host "=== DryRun：未做任何变更 ===" -ForegroundColor Yellow
     # -Purge 也会先备份（见下方备份段），这里不要错误地只在非 Purge 时提示。
     if (-not $NoBackup) {
-        Write-Host "  实际执行时会先备份配置与日志到 %ProgramData%\AI-Root-backup-<时间戳>" -ForegroundColor DarkGray
+        Write-Host "  实际执行时会先备份配置与日志到 %ProgramData%\Conduit-backup-<时间戳>" -ForegroundColor DarkGray
     }
     Write-Host "  实际执行: scripts\uninstall.ps1 $($(if ($Purge) { '-Purge ' } else { '' }))$($(if ($Force) { '-Force' } else { '' }))" -ForegroundColor DarkGray
     exit 0
@@ -167,7 +167,7 @@ if (-not $Force) {
 # ------------------------------------------------------------
 if (-not $NoBackup) {
     if (-not $BackupDir) {
-        $BackupDir = Join-Path $env:ProgramData ("AI-Root-backup-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+        $BackupDir = Join-Path $env:ProgramData ("Conduit-backup-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
     }
     Write-Host ""
     Write-Host "=== 备份配置与日志 ===" -ForegroundColor Cyan
@@ -211,15 +211,15 @@ Write-Host "=== 卸载 ===" -ForegroundColor Cyan
 
 if ($svc.Exists) {
     if (-not $found.Path) {
-        Write-Bad "服务已安装但找不到 AI-Root.exe，无法调用官方卸载流程。"
-        Write-Info "可手工执行: sc.exe delete AI-Root，然后清理 $dataDir"
+        Write-Bad "服务已安装但找不到 Conduit.exe，无法调用官方卸载流程。"
+        Write-Info "可手工执行: sc.exe delete Conduit，然后清理 $dataDir"
         exit 1
     }
-    $u = Invoke-AiRoot -Exe $found.Path -Arguments @("uninstall")
+    $u = Invoke-Conduit -Exe $found.Path -Arguments @("uninstall")
     Write-Host $u.Output
     if ($u.ExitCode -ne 0) {
-        Write-Bad "AI-Root uninstall 失败（exit=$($u.ExitCode)）"
-        Write-Info "服务可能仍存在，请检查: sc.exe query AI-Root"
+        Write-Bad "Conduit uninstall 失败（exit=$($u.ExitCode)）"
+        Write-Info "服务可能仍存在，请检查: sc.exe query Conduit"
         exit 1
     }
 } else {
@@ -249,7 +249,7 @@ if ($Purge) {
 # ------------------------------------------------------------
 Write-Host ""
 Write-Host "=== 卸载后校验 ===" -ForegroundColor Cyan
-$svc2 = Get-AiRootServiceState
+$svc2 = Get-ConduitServiceState
 if ($svc2.Exists) {
     Write-Bad "服务仍存在（状态 $($svc2.State)），卸载未生效。"
     exit 1

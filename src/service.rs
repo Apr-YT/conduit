@@ -21,8 +21,8 @@ use crate::winapi_raw;
 /// 解析部署目录（服务副本与全局包装器的落地位置）。
 ///
 /// 优先级：
-///   1) 环境变量 `AIROOT_DEPLOY_DIR`（便于自定义/多实例/CI）
-///   2) 通用默认值 `%ProgramData%\AI-Root`（机器级、非用户级、SYSTEM 可写）
+///   1) 环境变量 `CONDUIT_DEPLOY_DIR`（便于自定义/多实例/CI）
+///   2) 通用默认值 `%ProgramData%\Conduit`（机器级、非用户级、SYSTEM 可写）
 ///
 /// 之所以不写死在源码里某个盘符路径：部署位置属于**环境相关配置**，
 /// 硬编码会把某台机器的目录习惯带进发布物，也让他人无法按需调整。
@@ -32,8 +32,8 @@ fn deploy_dir() -> std::path::PathBuf {
     crate::config::machine_dir()
 }
 
-/// 将自身部署到 [`deploy_dir`] 并在 C:\Windows 写入 AI-Root.cmd 包装器，
-/// 使 AI-Root 在任意目录、任意身份（含智能体非交互进程）下均可直接调用。
+/// 将自身部署到 [`deploy_dir`] 并在 C:\Windows 写入 Conduit.cmd 包装器，
+/// 使 Conduit 在任意目录、任意身份（含智能体非交互进程）下均可直接调用。
 /// 返回服务应指向的可执行文件路径。
 ///
 /// ⚠ 部署失败**不得回退到源 exe**。旧实现 `return src_exe` 是 fail-open：
@@ -43,7 +43,7 @@ fn deploy_dir() -> std::path::PathBuf {
 fn deploy_global(src_exe: &std::path::Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let dir = deploy_dir();
     let deploy_dir = dir.as_path();
-    let deploy_exe = deploy_dir.join("AI-Root.exe");
+    let deploy_exe = deploy_dir.join("Conduit.exe");
     std::fs::create_dir_all(deploy_dir).map_err(|e| {
         format!(
             "无法创建部署目录 {}: {e}。拒绝安装：回退到源路径会让服务以 SYSTEM \
@@ -59,13 +59,13 @@ fn deploy_global(src_exe: &std::path::Path) -> Result<std::path::PathBuf, Box<dy
     })?;
     // 全局包装器只是命令行便利项，写不进去不影响服务安全边界，保持降级。
     // 全局包装器：转发所有参数（%*）。C:\Windows 默认在系统 PATH 中，
-    // 写入后 AI-Root 在任意 shell / 任意身份下均可直接调用。
-    let wrapper = std::path::Path::new("C:\\Windows\\AI-Root.cmd");
+    // 写入后 Conduit 在任意 shell / 任意身份下均可直接调用。
+    let wrapper = std::path::Path::new("C:\\Windows\\Conduit.cmd");
     let content = format!("@echo off\r\n\"{}\" %*\r\n", deploy_exe.display());
     if let Err(e) = std::fs::write(wrapper, content) {
         eprintln!("[warn] 无法写入全局包装器 {}: {e}", wrapper.display());
     } else {
-        println!("[ok] 已部署全局命令: AI-Root (C:\\Windows\\AI-Root.cmd)");
+        println!("[ok] 已部署全局命令: Conduit (C:\\Windows\\Conduit.cmd)");
     }
     Ok(deploy_exe)
 }
@@ -121,7 +121,7 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|s| format!("{:?}", s.current_state))
                 .unwrap_or_else(|| "unknown".to_string());
             return Err(format!(
-                "服务 {} 已存在（状态: {state}）。重装请先 `AI-Root uninstall`；仅更新二进制请用 `AI-Root update <新exe>`。",
+                "服务 {} 已存在（状态: {state}）。重装请先 `Conduit uninstall`；仅更新二进制请用 `Conduit update <新exe>`。",
                 common::SERVICE_NAME
             )
             .into());
@@ -136,7 +136,7 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
 
     let info = ServiceInfo {
         name: OsString::from(common::SERVICE_NAME),
-        display_name: OsString::from("AI-Root (SYSTEM 提权中继)"),
+        display_name: OsString::from("Conduit (SYSTEM 提权中继)"),
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
@@ -179,7 +179,7 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
     common::set_enabled(true)?;
 
     println!("[ok] 服务已注册: {} (LocalSystem, 自启)", common::SERVICE_NAME);
-    println!("启动命令: AI-Root start");
+    println!("启动命令: Conduit start");
     Ok(())
 }
 
@@ -191,11 +191,11 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// | 保留（重新安装后继续生效） | 删除（可再生成 / 必须清除） |
 /// |---|---|
-/// | `policy.toml` 管理员授权策略 | `AI-Root.exe` / `.old` / `.new` |
+/// | `policy.toml` 管理员授权策略 | `Conduit.exe` / `.old` / `.new` |
 /// | `rules.d\` 自定义自动化规则 | `secrets\token.txt`（SYSTEM 凭据） |
 /// | `logs\` 审计与事件日志 | `state\sid.txt`（安装用户身份记录） |
 /// | `state\policy.initialized` 初始化标记 | `state\tmp\`（临时脚本） |
-/// | `%LOCALAPPDATA%\AI-Root\user.toml` | `state\pending\`（待确认请求） |
+/// | `%LOCALAPPDATA%\Conduit\user.toml` | `state\pending\`（待确认请求） |
 /// |  | `state\enabled.flag`（服务已不存在） |
 ///
 /// 为什么不能 `remove_dir_all`：它会删掉整个数据目录，紧接着却打印
@@ -236,7 +236,7 @@ pub fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 1. 程序文件（部署副本与更新暂存/备份）──
     let mut removed_program = 0usize;
-    for name in ["AI-Root.exe", "AI-Root.exe.old", "AI-Root.exe.new"] {
+    for name in ["Conduit.exe", "Conduit.exe.old", "Conduit.exe.new"] {
         let p = dir.join(name);
         if !p.exists() {
             continue;
@@ -272,7 +272,7 @@ pub fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
         let _ = std::fs::remove_file(&flag);
     }
 
-    let wrapper = std::path::Path::new("C:\\Windows\\AI-Root.cmd");
+    let wrapper = std::path::Path::new("C:\\Windows\\Conduit.cmd");
     if wrapper.exists() {
         match std::fs::remove_file(wrapper) {
             Ok(()) => println!("[ok] 已清理全局包装器: {}", wrapper.display()),
@@ -366,10 +366,10 @@ pub fn start_svc() -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// 权限位：`SERVICE_START`=0x10=SDDL `RP`，`SERVICE_STOP`=0x20=SDDL `WP`。
 /// 效果：智能体进程（以安装用户身份运行，非提权）此后可执行
-/// `AI-Root stop/start/update`，无需管理员 → 二进制更新彻底自治。
+/// `Conduit stop/start/update`，无需管理员 → 二进制更新彻底自治。
 /// 失败不致命（install 继续，仅降级为「更新仍需管理员」）。
 ///
-/// 可独立以 `AI-Root grant` 调用（需管理员）：用于**对已存在的服务**补发授权，
+/// 可独立以 `Conduit grant` 调用（需管理员）：用于**对已存在的服务**补发授权，
 /// 无需卸载重装（deploy.ps1 会在部署后自动调用一次）。
 pub fn grant_acl() -> Result<(), Box<dyn std::error::Error>> {
     let Some(sid) = common::get_user_sid() else {
@@ -551,7 +551,7 @@ fn wait_running(svc: &windows_service::service::Service, secs: u64) -> bool {
 /// ## 安全模型
 ///
 /// 只做「PE 头校验 + 打印 SHA-256」在安全上等于零：
-/// 任何能执行 `AI-Root update` 的人都能把任意 PE 变成 LocalSystem 服务，
+/// 任何能执行 `Conduit update` 的人都能把任意 PE 变成 LocalSystem 服务，
 /// 而 `install` 又主动给安装用户授予了服务 STOP/START 权限 ——
 /// 于是「非提权用户 → SYSTEM」是一条不需要令牌、不需要读文件的直路。
 ///
@@ -561,7 +561,7 @@ fn wait_running(svc: &windows_service::service::Service, secs: u64) -> bool {
 /// 2. **发布者绑定**：签名者证书 SHA-256 必须命中策略 `trusted_publishers`
 ///    （只验「有签名」不够 —— 任何人都能自签一张证书）；
 /// 3. **目标固定**：写入目标取自 SCM 的实际 `ImagePath`，并强制它位于受 ACL
-///    保护的数据目录内；不再用环境变量 `AIROOT_DEPLOY_DIR` 推算（那既会写错位置，
+///    保护的数据目录内；不再用环境变量 `CONDUIT_DEPLOY_DIR` 推算（那既会写错位置，
 ///    也是一个「以 SYSTEM 身份向任意目录写文件」的原语）。
 ///
 /// 另加：架构必须与当前进程一致；拒绝版本降级；复制后二次校验 SHA-256；
@@ -571,8 +571,28 @@ fn wait_running(svc: &windows_service::service::Service, secs: u64) -> bool {
 /// 校验输入 → 加载策略/信任根 → 验签 → 定位 ImagePath → 版本比对 →
 /// 停服务 → 复制到 `.new` → 校验 → 换名（旧文件留 `.old`）→ 启动 → 健康检查
 /// → 成功删 `.old` / 失败回滚。
-pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::policy;
+/// 从服务注册的 ImagePath 里取出纯可执行文件路径。
+///
+/// `query_config().executable_path` 是**完整命令行**（install 时写成
+/// `"C:\...\Conduit.exe" --service`）。把它当路径去 rename，会得到一个
+/// 以 ` --service` 结尾的不存在的名字，报「系统找不到指定的文件」。
+fn image_path_of(raw: &std::path::Path) -> std::path::PathBuf {
+    let owned = raw.to_string_lossy().to_string();
+    let trimmed = owned.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return std::path::PathBuf::from(&rest[..end]);
+        }
+    }
+    // 未加引号：截到第一个 `.exe`（含）为止，忽略其后的参数
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find(".exe") {
+        return std::path::PathBuf::from(&trimmed[..idx + 4]);
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {    use crate::policy;
     use crate::signature;
 
     // ── 0. 输入基本校验 ──
@@ -598,57 +618,76 @@ pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::
     if pol.is_degraded() {
         return Err("策略文件不可用（降级状态），拒绝更新".into());
     }
-    if pol.file.trusted_publishers.is_empty() {
-        return Err(
-            "未配置可信发布者，拒绝更新。\n\
-             建立信任根（需管理员，对已发布版本执行一次）：\n\
-              AI-Root trust-publisher <已签名的新版本 AI-Root.exe>\n\
-             注意：只接受 Authenticode **嵌入签名**；catalog 签名（System32 常见）不被接受。"
-                .into(),
-        );
-    }
-    let report = signature::verify_file(new_exe, &pol.file.trusted_publishers);
-    if !report.is_acceptable() {
+    // ── 1. 信任判定：本地构建白名单优先，否则走 Authenticode 验签 ──
+    //
+    // 白名单只对「待更新文件本身落在这些目录下」生效，用于自己编译、自己部署的回路。
+    // 这些目录的写权限因此等价于更新权限 —— 只应指向开发者自己控制的构建输出目录。
+    let mut verified_sha: Option<String> = None;
+    let mut verified_signer: Option<String> = None;
+    let local_build =
+        policy::path_under_any_ci(&new_exe.to_string_lossy(), &pol.file.build_dirs);
+    if local_build {
+        println!("[ok] 本地构建白名单命中：{}", new_exe.display());
         common::log_event(serde_json::json!({
             "ts": common::now_str(),
-            "type": "update_rejected",
+            "type": "update_local_build",
             "path": new_exe.to_string_lossy(),
-            "chain_trusted": report.chain_trusted,
-            "trust_error": report.trust_error,
-            "signer": report.signer_subject,
-            "thumbprint": report.signer_thumbprint,
-            "publisher_allowed": report.publisher_allowed,
         }));
-        return Err(format!(
-            "签名验证失败，拒绝更新：\n  信任链: {}\n  失败码: {}\n  签名者: {}\n  证书指纹: {}\n  是否命中信任列表: {}\n\
-             （只接受由 trusted_publishers 中证书签名的二进制）",
-            if report.chain_trusted { "通过" } else { "未通过" },
-            report.trust_error.as_deref().unwrap_or("-"),
-            report.signer_subject.as_deref().unwrap_or("<无签名>"),
-            report.signer_thumbprint.as_deref().unwrap_or("-"),
-            if report.publisher_allowed { "是" } else { "否" },
-        )
-        .into());
-    }
-    // 二次确认：策略侧独立再判一次发布者（纵深防御 ——
-    // 即使 verify_file 内部的比对逻辑被改坏，这里也能拦住）
-    if let Some(thumb) = &report.signer_thumbprint {
-        if !pol.publisher_trusted(thumb) {
+    } else {
+        if pol.file.trusted_publishers.is_empty() {
+            return Err(
+                "未配置可信发布者，拒绝更新。\n\
+                 建立信任根（需管理员，对已发布版本执行一次）：\n\
+                  Conduit trust-publisher <已签名的新版本 Conduit.exe>\n\
+                 注意：只接受 Authenticode **嵌入签名**；catalog 签名（System32 常见）不被接受。"
+                    .into(),
+            );
+        }
+        let report = signature::verify_file(new_exe, &pol.file.trusted_publishers);
+        if !report.is_acceptable() {
+            common::log_event(serde_json::json!({
+                "ts": common::now_str(),
+                "type": "update_rejected",
+                "path": new_exe.to_string_lossy(),
+                "chain_trusted": report.chain_trusted,
+                "trust_error": report.trust_error,
+                "signer": report.signer_subject,
+                "thumbprint": report.signer_thumbprint,
+                "publisher_allowed": report.publisher_allowed,
+            }));
             return Err(format!(
-                "发布者证书 {thumb} 不在 trusted_publishers 中，拒绝更新"
+                "签名验证失败，拒绝更新：\n  信任链: {}\n  失败码: {}\n  签名者: {}\n  证书指纹: {}\n  是否命中信任列表: {}\n\
+                 （只接受由 trusted_publishers 中证书签名的二进制）",
+                if report.chain_trusted { "通过" } else { "未通过" },
+                report.trust_error.as_deref().unwrap_or("-"),
+                report.signer_subject.as_deref().unwrap_or("<无签名>"),
+                report.signer_thumbprint.as_deref().unwrap_or("-"),
+                if report.publisher_allowed { "是" } else { "否" },
             )
             .into());
         }
-    } else {
-        return Err("无法提取签名者证书指纹，拒绝更新".into());
-    }
+        // 二次确认：策略侧独立再判一次发布者（纵深防御 ——
+        // 即使 verify_file 内部的比对逻辑被改坏，这里也能拦住）
+        if let Some(thumb) = &report.signer_thumbprint {
+            if !pol.publisher_trusted(thumb) {
+                return Err(format!(
+                    "发布者证书 {thumb} 不在 trusted_publishers 中，拒绝更新"
+                )
+                .into());
+            }
+        } else {
+            return Err("无法提取签名者证书指纹，拒绝更新".into());
+        }
 
-    println!(
-        "[ok] 签名验证通过：{}",
-        report.signer_subject.as_deref().unwrap_or("<未知发布者>")
-    );
-    if let Some(h) = &report.file_sha256 {
-        println!("  新二进制 SHA256: {h}");
+        println!(
+            "[ok] 签名验证通过：{}",
+            report.signer_subject.as_deref().unwrap_or("<未知发布者>")
+        );
+        if let Some(h) = &report.file_sha256 {
+            println!("  新二进制 SHA256: {h}");
+        }
+        verified_sha = report.file_sha256.clone();
+        verified_signer = report.signer_subject.clone();
     }
 
     // ── 2. 目标路径 = 服务实际注册的 ImagePath（不用环境变量推算）──
@@ -661,7 +700,9 @@ pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::
             | ServiceAccess::START,
     )?;
     let cfg = service.query_config()?;
-    let deploy_exe = cfg.executable_path.clone();
+    // `executable_path` 是**完整命令行**，注册时带 `--service` 参数，
+    // 直接当路径用会让后面所有 rename/remove 都以「找不到文件」失败。
+    let deploy_exe = image_path_of(&cfg.executable_path);
     let deploy_dir = deploy_exe
         .parent()
         .ok_or("无法从服务 ImagePath 确定部署目录")?
@@ -719,15 +760,17 @@ pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::
     }
 
     // ── 5. 分阶段替换：先复制到 .new 并复核，再换名（旧文件留 .old）──
-    let staged = deploy_dir.join("AI-Root.exe.new");
-    let backup = deploy_dir.join("AI-Root.exe.old");
+    let staged = deploy_dir.join("Conduit.exe.new");
+    let backup = deploy_dir.join("Conduit.exe.old");
     let _ = std::fs::remove_file(&staged);
     if let Err(e) = std::fs::copy(new_exe, &staged) {
         return Err(format!("复制到暂存文件失败（服务已停止，原文件未动）: {e}").into());
     }
-    // 二次校验：防止复制被截断或暂存文件在复制后被替换
+    // 二次校验：防止复制被截断或暂存文件在复制后被替换。
+    // 直接比「暂存副本」与「源文件」的哈希，两条信任路径（验签 / 本地构建白名单）通用。
     let staged_sha = signature::sha256_file(&staged).ok();
-    if staged_sha != report.file_sha256 {
+    let source_sha = signature::sha256_file(new_exe).ok();
+    if staged_sha.is_none() || staged_sha != source_sha {
         let _ = std::fs::remove_file(&staged);
         let _ = service.start::<OsString>(&[]);
         return Err("复制后校验失败：暂存文件 SHA-256 与源文件不一致（已中止并重启旧版本）".into());
@@ -778,8 +821,8 @@ pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::
         "type": "update_done",
         "from": cur_ver,
         "to": new_ver,
-        "sha256": report.file_sha256,
-        "signer": report.signer_subject,
+        "sha256": verified_sha,
+        "signer": verified_signer,
     }));
     Ok(())
 }
@@ -814,7 +857,7 @@ windows_service::define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(_arguments: Vec<OsString>) {
     if let Err(e) = service_run() {
-        eprintln!("[AI-Root] 服务运行错误: {e}");
+        eprintln!("[Conduit] 服务运行错误: {e}");
     }
 }
 
@@ -859,7 +902,7 @@ fn service_run() -> Result<(), Box<dyn std::error::Error>> {
     // 用 `.ok()` 吞掉错误，等于「权限异常也照常提供 SYSTEM 中继」。
     common::ensure_token()
         .map_err(|e| format!("令牌/ACL 初始化失败，拒绝启动：{e}"))?;
-    /* 启用状态是运维的持久决定（`AI-Root disable` 就是删掉 enabled.flag）。
+    /* 启用状态是运维的持久决定（`Conduit disable` 就是删掉 enabled.flag）。
      * 服务启动只能「维持现状 + 补 ACL」，**不能**重建 flag —— 否则停一下再启动就把
      * disable 静默撤销了，kill switch 形同虚设（旧实现正是无条件 set_enabled(true)）。 */
     common::ensure_service_acl().map_err(|e| format!("数据目录 ACL 初始化失败，拒绝启动：{e}"))?;
@@ -906,7 +949,7 @@ mod tests {
 
     #[test]
     fn pe_machine_rejects_non_pe() {
-        let p = std::env::temp_dir().join(format!("airoot-nonpe-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("CONDUIT-nonpe-{}", std::process::id()));
         std::fs::write(&p, b"#!/bin/sh
 echo not a pe
 ").unwrap();
@@ -917,7 +960,7 @@ echo not a pe
 
     #[test]
     fn pe_machine_rejects_truncated_file() {
-        let p = std::env::temp_dir().join(format!("airoot-trunc-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("CONDUIT-trunc-{}", std::process::id()));
         std::fs::write(&p, b"MZ").unwrap();
         assert_eq!(pe_machine(&p), None, "只有 MZ 的短文件必须被拒");
         let _ = std::fs::remove_file(&p);

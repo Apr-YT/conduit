@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AI-Root 构建脚本（Windows + Git Bash / MSYS 用）
+# Conduit 构建脚本（Windows + Git Bash / MSYS 用）
 #
 # ═══════════════════════════════════════════════════════════════════════════
 #  快速使用
@@ -11,9 +11,9 @@
 #    - rustup + 任一下载目标（推荐 msvc：装 VS Build Tools 即可，无需额外配置）
 #
 #  环境变量（可选，均有自动探测，正常无需设置）
-#    AIROOT_RUST_ROOT      rust 根目录（含 cargo/ 与 rustup/；非标准安装位置时用）
-#    AIROOT_TARGET         目标三元组（默认 x86_64-pc-windows-gnu）
-#    AIROOT_TOOLCHAIN      首选 host 工具链名（默认 stable-<target>；找不到会自动
+#    CONDUIT_RUST_ROOT      rust 根目录（含 cargo/ 与 rustup/；非标准安装位置时用）
+#    CONDUIT_TARGET         目标三元组（默认 x86_64-pc-windows-gnu）
+#    CONDUIT_TOOLCHAIN      首选 host 工具链名（默认 stable-<target>；找不到会自动
 #                          改用其它已装该 target 的工具链，故一般不设）
 #    MINGW_BINUTILS_BIN    MinGW binutils 的 bin 目录（仅 gnu 目标需要）
 #    CARGO_TARGET_DIR      产物目录（默认 <仓库>/target）
@@ -23,7 +23,7 @@
 #   一、**优先向系统自省，而非猜测路径**。rust 根由 `rustup show home` 反推，
 #       cargo 由 `rustup which cargo` 直接定位，工具链在 `toolchains/` 下按
 #       「是否已装目标 target」挑选 —— 只要 rustup 在 PATH 中即可自举。
-#       仓库内**不硬编码任何具体盘符路径**；非标准安装位置请用 AIROOT_RUST_ROOT
+#       仓库内**不硬编码任何具体盘符路径**；非标准安装位置请用 CONDUIT_RUST_ROOT
 #       / MINGW_BINUTILS_BIN 告知，把"环境相关配置"留在环境里。
 #   二、配置下沉到 .cargo/config.toml（target-dir 等稳定配置的唯一来源）。
 #       本脚本只做与机器相关的事：定位工具链、注入 binutils、调 cargo。
@@ -47,14 +47,14 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
-TARGET_NAME="${AIROOT_TARGET:-x86_64-pc-windows-gnu}"
+TARGET_NAME="${CONDUIT_TARGET:-x86_64-pc-windows-gnu}"
 # ⚠ 区分两个概念（易错）：
 #   TARGET_NAME     = rustc 的**目标三元组**，如 x86_64-pc-windows-gnu
 #   TOOLCHAIN_NAME  = 首选 host **工具链名**，如 stable-x86_64-pc-windows-gnu
 #   二者不同名（后者多 "stable-" 前缀）。**但工具链名不必与目标同名** ——
 #   CI 上装的是 stable-x86_64-pc-windows-msvc + gnu target，同样能编 gnu 产物。
 #   故 TOOLCHAIN_NAME 仅作为**首选**，实际采用哪个由 pick_toolchain 决定。
-TOOLCHAIN_NAME="${AIROOT_TOOLCHAIN:-stable-$TARGET_NAME}"
+TOOLCHAIN_NAME="${CONDUIT_TOOLCHAIN:-stable-$TARGET_NAME}"
 
 # ---------- 工具函数 ----------
 # Windows 形式 → POSIX（Git Bash 的 PATH 只认 POSIX 形式）
@@ -86,14 +86,14 @@ if [ -z "$RUSTUP_BIN" ]; then
     if [ -x "$(to_posix "$cand")" ]; then RUSTUP_BIN="$(to_posix "$cand")"; break; fi
   done
 fi
-# 最后兜底：非标准安装位置（自定义 rust 根）用 AIROOT_RUST_ROOT 显式指定。
+# 最后兜底：非标准安装位置（自定义 rust 根）用 CONDUIT_RUST_ROOT 显式指定。
 # 仓库内**不硬编码任何具体盘符路径** —— 部署位置属于环境相关配置。
 # 注意：rustup.exe 通常在 <root>/cargo/bin/ 下（与 CARGO_HOME 共用 bin 目录）。
-if [ -z "$RUSTUP_BIN" ] && [ -n "${AIROOT_RUST_ROOT:-}" ]; then
-  for cand in "$(to_posix "$AIROOT_RUST_ROOT")/cargo/bin/rustup.exe" \
-              "$(to_posix "$AIROOT_RUST_ROOT")/rustup/bin/rustup.exe" \
-              "$(to_posix "$AIROOT_RUST_ROOT")/bin/rustup.exe" \
-              "$(to_posix "$AIROOT_RUST_ROOT")/rustup.exe"; do
+if [ -z "$RUSTUP_BIN" ] && [ -n "${CONDUIT_RUST_ROOT:-}" ]; then
+  for cand in "$(to_posix "$CONDUIT_RUST_ROOT")/cargo/bin/rustup.exe" \
+              "$(to_posix "$CONDUIT_RUST_ROOT")/rustup/bin/rustup.exe" \
+              "$(to_posix "$CONDUIT_RUST_ROOT")/bin/rustup.exe" \
+              "$(to_posix "$CONDUIT_RUST_ROOT")/rustup.exe"; do
     if [ -x "$cand" ]; then RUSTUP_BIN="$cand"; break; fi
   done
 fi
@@ -185,9 +185,9 @@ if [ -z "$TOOLCHAIN_BIN" ]; then
   fi
 fi
 
-# 1c) 回退：从 AIROOT_RUST_ROOT / RUSTUP_HOME / CARGO_HOME 推导（同样校验后才采信）
+# 1c) 回退：从 CONDUIT_RUST_ROOT / RUSTUP_HOME / CARGO_HOME 推导（同样校验后才采信）
 if [ -z "$TOOLCHAIN_BIN" ]; then
-  for var in "${AIROOT_RUST_ROOT:-}" "${RUSTUP_HOME:-}" "${CARGO_HOME:-}"; do
+  for var in "${CONDUIT_RUST_ROOT:-}" "${RUSTUP_HOME:-}" "${CARGO_HOME:-}"; do
     [ -z "$var" ] && continue
     base="$(to_posix "$var")"
     # 依次尝试：该目录本身当 rustup_home、其下 rustup/、其父目录下的常见名
@@ -213,7 +213,7 @@ fi
 
 if [ -z "$TOOLCHAIN_BIN" ]; then
   die "未找到可编 $TARGET_NAME 的 Rust 工具链。
-    已尝试: rustup which cargo、rustup show home、\$AIROOT_RUST_ROOT/\$RUSTUP_HOME/\$CARGO_HOME、默认安装位置
+    已尝试: rustup which cargo、rustup show home、\$CONDUIT_RUST_ROOT/\$RUSTUP_HOME/\$CARGO_HOME、默认安装位置
     请安装后重试：
       rustup target add $TARGET_NAME"
 fi
@@ -259,10 +259,10 @@ if [ "$TARGET_NAME" = "x86_64-pc-windows-gnu" ]; then
     done
   fi
 
-  # 2c) 兜底：与 rust 根同级的自定义布局（AIROOT_RUST_ROOT=D:\x\rust → D:\x\mingw64\bin）
+  # 2c) 兜底：与 rust 根同级的自定义布局（CONDUIT_RUST_ROOT=D:\x\rust → D:\x\mingw64\bin）
   #      非标准安装位置用环境变量告知，仓库内不硬编码任何盘符路径。
-  if [ -z "$BINUTILS_BIN" ] && [ -n "${AIROOT_RUST_ROOT:-}" ]; then
-    rr_parent="$(dirname "$(to_posix "$AIROOT_RUST_ROOT")")"
+  if [ -z "$BINUTILS_BIN" ] && [ -n "${CONDUIT_RUST_ROOT:-}" ]; then
+    rr_parent="$(dirname "$(to_posix "$CONDUIT_RUST_ROOT")")"
     for cand in "$rr_parent/mingw64/bin" "$rr_parent/mingw-binutils/bin" "$rr_parent/mingw/bin"; do
       if [ -x "$cand/as.exe" ]; then BINUTILS_BIN="$cand"; break; fi
     done
@@ -295,7 +295,7 @@ fi
 
 # 产物目录：CARGO_TARGET_DIR 优先（cargo 约定，CI 会设置），否则仓库内 target/
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-EXE="$(to_posix "$TARGET_DIR")/$TARGET_NAME/release/AI-Root.exe"
+EXE="$(to_posix "$TARGET_DIR")/$TARGET_NAME/release/Conduit.exe"
 
 info "rust 根目录 : $RUST_ROOT"
 info "cargo       : $CARGO_EXE"

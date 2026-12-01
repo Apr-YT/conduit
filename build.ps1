@@ -1,7 +1,7 @@
-﻿# AI-Root 一键构建脚本(本机与 CI 通用)
+﻿# Conduit 一键构建脚本(本机与 CI 通用)
 #
 # 用法:  powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
-# 产物:  <仓库>/target/<target>/release/AI-Root.exe
+# 产物:  <仓库>/target/<target>/release/Conduit.exe
 #
 # 设计原则(2026-10-04 重构, 从 207 行削至约 90 行):
 #   一、与 build.sh 共享 .cargo/config.toml, 不再各自维护 target-dir/链接器配置。
@@ -40,7 +40,7 @@ function Resolve-RustupRoot {
     $candidates = @()
 
     # 1) 显式指定
-    if ($env:AIROOT_RUST_ROOT) { $candidates += (Join-Path $env:AIROOT_RUST_ROOT "rustup") }
+    if ($env:CONDUIT_RUST_ROOT) { $candidates += (Join-Path $env:CONDUIT_RUST_ROOT "rustup") }
     if ($env:RUSTUP_HOME)      { $candidates += $env:RUSTUP_HOME }
 
     # 2) 让 rustup 自省(可移植关键: 不依赖硬编码路径)
@@ -67,12 +67,12 @@ $rustupRoot = Resolve-RustupRoot
 if (-not $rustupRoot) {
     Write-Error @"
 未找到 rustup 根目录(含 toolchains 子目录)。
-已尝试: AIROOT_RUST_ROOT, RUSTUP_HOME, rustup 自省, %USERPROFILE%\.rustup
+已尝试: CONDUIT_RUST_ROOT, RUSTUP_HOME, rustup 自省, %USERPROFILE%\.rustup
 
 请先安装 Rust(含 rustup):
   winget install Rustlang.Rustup
 或访问 https://rustup.rs。安装后重开终端再试。
-若 rust 装在非默认位置, 可用 AIROOT_RUST_ROOT 指定其根目录(含 cargo\ 与 rustup\)。
+若 rust 装在非默认位置, 可用 CONDUIT_RUST_ROOT 指定其根目录(含 cargo\ 与 rustup\)。
 "@
 }
 $toolchainsDir = Join-Path $rustupRoot "toolchains"
@@ -101,7 +101,7 @@ if (-not $env:CARGO_HOME) {
 # ---- 1) 选择 target ----
 # ⚠ 判断依据是「toolchains\ 下**是否装了该 target**」, 而非「是否存在同名目录」。
 #   原因见下方步骤 2 的说明: host 工具链名不必等于目标三元组。
-#   另外可用 AIROOT_TARGET 强制指定目标(与 build.sh 保持一致)。
+#   另外可用 CONDUIT_TARGET 强制指定目标(与 build.sh 保持一致)。
 $allToolchains = Get-ChildItem $toolchainsDir -Directory -ErrorAction SilentlyContinue
 function Test-AnyToolchainHasTarget {
     param([string]$Target)
@@ -111,7 +111,7 @@ function Test-AnyToolchainHasTarget {
     return $false
 }
 
-$TARGET = $env:AIROOT_TARGET
+$TARGET = $env:CONDUIT_TARGET
 if (-not $TARGET) {
     # 默认优先 msvc(Windows 标准路径), 但需 link.exe 才能真正链接;
     # 仅工具链存在而无 VS Build Tools 仍会失败, 故必须探测 link.exe。
@@ -278,7 +278,7 @@ $buildExit = $LASTEXITCODE
 $ErrorActionPreference = $prevEAP
 if ($buildExit -ne 0) { Write-Error "构建失败 (exit=$buildExit)" }
 
-$exe = Join-Path $targetDir "$TARGET\release\AI-Root.exe"
+$exe = Join-Path $targetDir "$TARGET\release\Conduit.exe"
 if (-not (Test-Path $exe)) { Write-Error "构建未产出 exe: $exe" }
 Write-Host "[OK] 产物: $exe" -ForegroundColor Green
 Write-Host ("     SHA256: " + (Get-FileHash $exe -Algorithm SHA256).Hash) -ForegroundColor Green

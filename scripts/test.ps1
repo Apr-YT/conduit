@@ -99,8 +99,8 @@ foreach ($l in $collected) {
 
 # 环境能力（用于解释 skip 与「无法覆盖」）
 $isAdmin = Test-IsAdmin
-$svc = Get-AiRootServiceState
-$exe = Find-AiRootExe -RepoRoot $repoRoot
+$svc = Get-ConduitServiceState
+$exe = Find-ConduitExe -RepoRoot $repoRoot
 
 if ($Json) {
     [pscustomobject]@{
@@ -159,7 +159,7 @@ $notCovered = @(
     "域环境下的管道 SDDL 与非交互登录连接"
 )
 if ($svc.Exists) {
-    Write-Host "  （本机已安装 AI-Root 服务，状态 $($svc.State)；上述用例不依赖它的存在）" -ForegroundColor DarkGray
+    Write-Host "  （本机已安装 Conduit 服务，状态 $($svc.State)；上述用例不依赖它的存在）" -ForegroundColor DarkGray
 }
 foreach ($n in $notCovered) { Write-Host "  - $n" -ForegroundColor DarkGray }
 

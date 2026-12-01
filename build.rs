@@ -1,7 +1,7 @@
-// 构建脚本：为 Windows 目标嵌入应用图标（assets/AI-Root.rc + AI-Root.ico）
+// 构建脚本：为 Windows 目标嵌入应用图标（assets/Conduit.rc + Conduit.ico）
 //
 // 设计原则：**资源嵌入是可选增强，绝不能阻断构建**。
-//   - 资源文件缺失（assets/AI-Root.rc 未随仓库分发）时直接跳过，仅打印告警。
+//   - 资源文件缺失（assets/Conduit.rc 未随仓库分发）时直接跳过，仅打印告警。
 //   - 资源编译器不可用时（gnu 目标缺 windres、msvc 目标缺 rc.exe）降级跳过，
 //     仅缺失图标，不影响功能与编译 —— 保证任何环境都能产出可运行的 exe。
 //
@@ -20,7 +20,7 @@ fn main() {
     }
 
     // 资源文件不存在：跳过（仓库可能未含 assets，或构建环境精简）
-    let rc_path = "assets/AI-Root.rc";
+    let rc_path = "assets/Conduit.rc";
     if !std::path::Path::new(rc_path).exists() {
         eprintln!("cargo:warning=未找到 {rc_path}，跳过图标嵌入（不影响功能）");
         return;
@@ -30,9 +30,11 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").expect("No OUT_DIR env var");
 
     if target_env == "msvc" {
-        let out_file = format!("{}\\AI-Root.lib", out_dir);
+        let out_file = format!("{}\\Conduit.lib", out_dir);
+        // /I assets 不能省：.rc 里的 ICON "Conduit.ico" 是相对路径，rc.exe 只在
+        // /I 目录里找。此前只加 out_dir，图标在 CI 的 msvc 目标上一直静默跳过。
         match std::process::Command::new("rc.exe")
-            .args(["/fo", &out_file, "/I", &out_dir])
+            .args(["/fo", &out_file, "/I", "assets"])
             .arg(rc_path)
             .status()
         {
@@ -58,7 +60,7 @@ fn main() {
         }
         // 目标架构：gnu 下我们只关心 x64（本项目仅发布 x86_64-pc-windows-gnu）。
         // windres 默认按自身前缀推导位数，显式指明更稳。
-        let res_obj = format!("{}\\AI-Root-res.o", out_dir);
+        let res_obj = format!("{}\\Conduit-res.o", out_dir);
         match std::process::Command::new("windres")
             .args(["--include-dir", &out_dir, "-I", "assets"])
             .arg(rc_path)

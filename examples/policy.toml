@@ -1,13 +1,13 @@
-# AI-Root 管理员授权策略（示例）
+# Conduit 管理员授权策略（示例）
 #
 # 用法：
-#   1. 以管理员身份复制到 %ProgramData%\AI-Root\policy.toml
-#      （或直接 `AI-Root config init` 生成默认策略后再按需修改）
-#   2. 运行 `AI-Root config check` 校验
+#   1. 以管理员身份复制到 %ProgramData%\Conduit\policy.toml
+#      （或直接 `Conduit config init` 生成默认策略后再按需修改）
+#   2. 运行 `Conduit config check` 校验
 #   3. 无需重启服务：下次请求即按新策略判定
 #
 # 本文件是**可校验的完整示例**，不是默认策略的全文。
-# 默认策略（67 条规则）请用 `AI-Root config init` 生成后查看。
+# 默认策略（67 条规则）请用 `Conduit config init` 生成后查看。
 #
 # 权限要求：该文件必须仅 SYSTEM / Administrators 可写。
 # 安装后由 `install` 自动设置 ACL；手工放置时请自行确认。
@@ -36,10 +36,10 @@ workspace_roots = [
 approved_services = ["Spooler", "Dnscache"]
 
 # update 的信任根：发布者证书 SHA-256（64 位 hex）
-# 用 `AI-Root trust-publisher <已签名exe>` 写入，不要手抄
+# 用 `Conduit trust-publisher <已签名exe>` 写入，不要手抄
 trusted_publishers = []
 
-# true 时传统 shell（AI-Root run "..."）不再逐次确认
+# true 时传统 shell（Conduit run "..."）不再逐次确认
 # ⚠ 只有在你完全信任所有能拿到令牌的进程时才设 true
 allow_legacy_shell = false
 

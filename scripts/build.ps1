@@ -50,8 +50,8 @@ if (-not $env:CARGO_TARGET_DIR -and -not (Test-AsciiPath $repoRoot)) {
 # 2. 目标选择
 # ------------------------------------------------------------
 if ($Target -ne "auto") {
-    $env:AIROOT_TARGET = "x86_64-pc-windows-$Target"
-    if (-not $Quiet) { Write-Note "强制目标: $($env:AIROOT_TARGET)" }
+    $env:CONDUIT_TARGET = "x86_64-pc-windows-$Target"
+    if (-not $Quiet) { Write-Note "强制目标: $($env:CONDUIT_TARGET)" }
 }
 
 # ------------------------------------------------------------
@@ -64,7 +64,7 @@ if ($Clean) {
         exit 1
     }
     $cleanArgs = @("clean")
-    if ($env:AIROOT_TARGET) { $cleanArgs += @("--target", $env:AIROOT_TARGET) }
+    if ($env:CONDUIT_TARGET) { $cleanArgs += @("--target", $env:CONDUIT_TARGET) }
     if (-not $Quiet) { Write-Note "[*] 清理产物: cargo $($cleanArgs -join ' ')" }
     # cargo 按进程当前目录查找 Cargo.toml，必须显式切到仓库根。
     Push-Location $repoRoot
@@ -109,7 +109,7 @@ if (-not $buildOk) {
 # ------------------------------------------------------------
 # 5. 定位并报告产物
 # ------------------------------------------------------------
-$exe = Find-AiRootExe -RepoRoot $repoRoot
+$exe = Find-ConduitExe -RepoRoot $repoRoot
 if (-not $exe.Path) {
     Write-Bad "构建完成但找不到产物: $($exe.Source)"
     exit 1
@@ -118,7 +118,7 @@ if (-not $exe.Path) {
 $item = Get-Item $exe.Path
 $sha = (Get-FileHash $exe.Path -Algorithm SHA256).Hash
 $ver = ""
-$v = Invoke-AiRoot -Exe $exe.Path -Arguments @("--version")
+$v = Invoke-Conduit -Exe $exe.Path -Arguments @("--version")
 if ($v.ExitCode -eq 0 -and $v.Output) { $ver = ($v.Output -split "`r?`n")[0] }
 
 Write-Host ""
