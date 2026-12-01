@@ -25,9 +25,8 @@ const SERVER_INFO = { name: 'conduit', version: require('./package.json').versio
 function resolveConduit() {
   const candidates = [
     process.env.CONDUIT_EXE,
-    'D:/Kiln/Conduit/Conduit.exe',                    // 成品目录
-    'D:/compile/Conduit/target/release/Conduit.exe',  // 开发构建
-    'C:\\ProgramData\\Conduit\\Conduit.exe',          // 服务部署副本
+    'D:/compile/Conduit/target/release/Conduit.exe',  // 开发构建（当前主用）
+    'C:\\ProgramData\\Conduit\\Conduit.exe',          // 服务部署副本（构建缺失时兜底）
   ].filter(Boolean)
   for (const c of candidates) {
     try {
