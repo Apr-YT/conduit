@@ -81,6 +81,11 @@
 
 ### Fixed
 
+- **`log --since` / `tail --since` 的非法输入被静默忽略**。`parse_since` 原来
+  返回 `Option`，`garbage`、`1.5h`、`-5m` 这类输入解析失败后当作「不过滤」，
+  于是 `log --since garbage` 把全部事件原样吐出来，调用方以为按时间筛过了，
+  实际一条没筛。现在返回 `Result`，坏输入直接报错并以非零退出；顺带给时长
+  乘法加了 `checked_mul`，`9999999999999999d` 不会在 release 里静默回绕。
 - **`update` 从未成功过**。`query_config().executable_path` 是完整命令行
   （注册时带 `--service`），代码却当纯路径去 `rename`，每次都以「系统找不到
   指定的文件」失败。新增 `image_path_of` 剥离参数。
@@ -110,7 +115,7 @@
 
 ### Tests
 
-- 205 passed（新增 explain/evaluate 一致性、UTF-16 解码、管道实例忙时的连接重试用例）。
+- 207 passed（新增 explain/evaluate 一致性、UTF-16 解码、管道实例忙时的连接重试、`--since` 解析用例）。
 
 
 ## [1.4.2] - 2026-10-21

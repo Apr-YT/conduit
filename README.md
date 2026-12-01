@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable%20%7C%20edition%202021-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg)](#平台支持)
-[![Tests](https://img.shields.io/badge/tests-205%20passed-brightgreen.svg)](#测试)
+[![Tests](https://img.shields.io/badge/tests-207%20passed-brightgreen.svg)](#测试)
 
 用命名管道把命令转交给 LocalSystem 服务执行，让非提权的智能体进程拿到 SYSTEM 权限，不需要 UAC 弹窗。装一次服务，之后靠一个共享令牌和一份服务端授权策略运行。
 
@@ -602,7 +602,7 @@ bash build.sh
 cargo test --release --target x86_64-pc-windows-gnu
 ```
 
-共 205 个测试：
+共 207 个测试：
 
 | 模块 | 数量 | 覆盖内容 |
 |---|---|---|
@@ -615,6 +615,7 @@ cargo test --release --target x86_64-pc-windows-gnu
 | `server` | 32 | 恒定时间令牌比较、失败熔断与 SID 封禁、`handle_client` 端到端、确认重放 |
 | `signature` | 6 | WinVerifyTrust 调用、发布者指纹白名单、空信任根不接受任何签名 |
 | `service` | 4 | PE 架构识别、版本号解析与降级判断 |
+| `main` | 2 | `--since` 相对时长解析：合法单位、非法输入必须报错 |
 
 集成测试使用真实命名管道（`e2e_pipe_pair()` 在进程内创建管道对）和真实 `icacls`，
 不 mock IO。

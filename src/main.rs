@@ -264,8 +264,7 @@ fn main() {
             // 实时跟随 events.jsonl（增量读），终端实时显示 AI 操作（exec_start/exec_done 等）。
             // 支持 --caller/--type/--since 过滤，AI 可快速锁定特定事件。
             // Ctrl+C 退出；Ctrl+C 无法在 Rust 中优雅捕获，直接终止即可（无副作用）。
-            tail_events(&args[2..]);
-            Ok(())
+            tail_events(&args[2..])
         }
         _ => {
             print_help(color_enabled());
@@ -1227,32 +1226,42 @@ struct TailFilter {
 }
 
 /// 解析相对时长（如 `5m`/`1h`/`30s`/`1d`）为本地截止时刻。
-/// 仅支持相对时长，不支持绝对时间；解析失败返回 None（不过滤）。
-fn parse_since(spec: &str) -> Option<chrono::NaiveDateTime> {
+///
+/// 非法输入必须报错，不能静默退化成「不过滤」：`log --since garbage` 曾把
+/// 全部事件原样吐出来，调用方以为按时间筛过了，实际一条没筛。
+fn parse_since(spec: &str) -> Result<chrono::NaiveDateTime, String> {
     let s = spec.trim();
     if s.is_empty() {
-        return None;
+        return Err("--since 需要一个相对时长，例如 30m / 1h / 2d".into());
     }
     // 末位单位字符（ASCII，单字节安全）
-    let unit = *s.as_bytes().last()?;
+    let unit = *s.as_bytes().last().expect("s 非空");
     if !matches!(unit, b's' | b'm' | b'h' | b'd') {
-        return None;
+        return Err(format!("--since 不支持 {spec:?}：单位必须是 s / m / h / d"));
     }
     let num_str = &s[..s.len() - 1];
-    let n: i64 = num_str.parse().ok()?;
+    let n: i64 = num_str
+        .parse()
+        .map_err(|_| format!("--since 的数值部分不是整数：{spec:?}"))?;
+    if n < 0 {
+        return Err("--since 不能为负数".into());
+    }
+    // checked_mul：`9999999999999999d` 这种量级直接 overflow，不能让 release
+    // 构建静默回绕成一个负的截止时刻。
     let secs = match unit {
-        b's' => n,
-        b'm' => n * 60,
-        b'h' => n * 3600,
-        b'd' => n * 86400,
-        _ => return None,
-    };
+        b's' => Some(n),
+        b'm' => n.checked_mul(60),
+        b'h' => n.checked_mul(3600),
+        b'd' => n.checked_mul(86400),
+        _ => None,
+    }
+    .ok_or_else(|| format!("--since 的时长过大：{spec:?}"))?;
     let cutoff = chrono::Local::now() - chrono::Duration::seconds(secs);
-    Some(cutoff.naive_local())
+    Ok(cutoff.naive_local())
 }
 
 /// 解析 `tail` 的过滤参数（位置参数忽略，仅认 --caller/--type/--since）。
-fn parse_tail_filter(args: &[String]) -> TailFilter {
+fn parse_tail_filter(args: &[String]) -> Result<TailFilter, String> {
     let mut f = TailFilter {
         caller: None,
         type_: None,
@@ -1275,15 +1284,14 @@ fn parse_tail_filter(args: &[String]) -> TailFilter {
             }
             "--since" => {
                 i += 1;
-                if i < args.len() {
-                    f.since = parse_since(&args[i]);
-                }
+                let raw = args.get(i).ok_or("--since 需要一个值")?;
+                f.since = Some(parse_since(raw)?);
             }
             _ => {}
         }
         i += 1;
     }
-    f
+    Ok(f)
 }
 
 /// 单条事件是否通过过滤条件（任一条件不满足即不显示）。
@@ -1544,7 +1552,7 @@ fn job_command(args: &[String]) -> Result<(), String> {
 /// 原样输出每一行事件，便于直接喂给 jq 或别的消费方。
 fn log_command(args: &[String]) -> Result<(), String> {
     let on = color_enabled();
-    let filter = parse_tail_filter(args);
+    let filter = parse_tail_filter(args)?;
     let json_mode = args.iter().any(|a| a == "--json");
 
     let mut limit: usize = 200;
@@ -1592,9 +1600,9 @@ fn log_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn tail_events(args: &[String]) {
+fn tail_events(args: &[String]) -> Result<(), String> {
     let on = color_enabled();
-    let filter = parse_tail_filter(args);
+    let filter = parse_tail_filter(args)?;
     let mut offset: u64 = 0;
     println!(
         "{} {}",
@@ -2292,4 +2300,28 @@ fn print_help(on: bool) {
         .replace("用法:", &c(C_CYAN, "用法:", on))
         .replace("示例:", &c(C_CYAN, "示例:", on));
     println!("{title}{body}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_since;
+
+    #[test]
+    fn parse_since_accepts_relative_units() {
+        assert!(parse_since("30s").is_ok());
+        assert!(parse_since("5m").is_ok());
+        assert!(parse_since("2h").is_ok());
+        assert!(parse_since("1d").is_ok());
+        assert!(parse_since(" 15m ").is_ok(), "两端空白应被裁掉");
+        assert!(parse_since("0h").is_ok(), "0 表示从此刻起，合法");
+    }
+
+    /// 非法输入曾经被静默当成「不过滤」：`log --since garbage` 会把全部事件
+    /// 原样吐出来，调用方以为筛过了。现在必须报错。
+    #[test]
+    fn parse_since_rejects_invalid_input() {
+        for bad in ["", "garbage", "5x", "h", "1.5h", "-5m", "9999999999999999d"] {
+            assert!(parse_since(bad).is_err(), "{bad:?} 应当报错");
+        }
+    }
 }
