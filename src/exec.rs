@@ -1411,6 +1411,33 @@ mod tests {
         assert!(r.error.is_none(), "error={:?}", r.error);
     }
 
+    /// 1MB 截断的端到端覆盖：真实跑一个输出约 2MB 的命令。
+    ///
+    /// 为什么不 mock：截断发生在读线程"边读边写缓冲"的循环里，只测
+    /// `truncate_utf8` 覆盖不到「读到上限后仍继续消费管道、避免子进程
+    /// 写满阻塞」这条路径 —— 那正是 B1 修复的核心行为。
+    #[test]
+    fn run_argv_truncates_huge_output_at_limit() {
+        // 120000 行 × 17 字节 ≈ 2.0 MB
+        let r = run_argv(
+            "cmd",
+            &[
+                "/c".to_string(),
+                "for /L %i in (1,1,120000) do @echo 0123456789abcdef".to_string(),
+            ],
+            None,
+            120_000,
+        );
+        assert!(r.error.is_none(), "error={:?}", r.error);
+        assert!(r.truncated, "超过 1MB 必须标记 truncated");
+        assert_eq!(
+            r.stdout.len(),
+            crate::common::OUTPUT_LIMIT,
+            "应精确截断到上限，实际 {}",
+            r.stdout.len()
+        );
+    }
+
     // ---------- shell 模式（保留原有用例）----------
 
     #[test]

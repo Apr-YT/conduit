@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable%20%7C%20edition%202021-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg)](#平台支持)
-[![Tests](https://img.shields.io/badge/tests-207%20passed-brightgreen.svg)](#测试)
+[![Tests](https://img.shields.io/badge/tests-208%20passed-brightgreen.svg)](#测试)
 
 用命名管道把命令转交给 LocalSystem 服务执行，让非提权的智能体进程拿到 SYSTEM 权限，不需要 UAC 弹窗。装一次服务，之后靠一个共享令牌和一份服务端授权策略运行。
 
@@ -602,12 +602,12 @@ bash build.sh
 cargo test --release --target x86_64-pc-windows-gnu
 ```
 
-共 207 个测试：
+共 208 个测试：
 
 | 模块 | 数量 | 覆盖内容 |
 |---|---|---|
 | `policy` | 44 | 三级判定、内置保护不可被策略覆盖、deny 优先、路径根约束、降级模式 |
-| `exec` | 26 | cmd 元字符转义、argv 直调不经 shell、UTF-8 安全截断、超时终止进程树 |
+| `exec` | 27 | cmd 元字符转义、argv 直调不经 shell、UTF-8 安全截断、1MB 截断端到端、超时终止进程树 |
 | `config` | 25 | 三层合并优先级、用户层只能收紧、坏配置不放宽、布局迁移、TOML 严格字段 |
 | `common` | 15 | ACL 硬化与幂等、不把 SYSTEM 降级为只读、子目录递归硬化、二进制 DACL 校验、日志脱敏 |
 | `consent` | 13 | 批准内容绑定参数哈希、一次性消费、TTL 过期 |

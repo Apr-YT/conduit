@@ -115,7 +115,7 @@
 
 ### Tests
 
-- 207 passed（新增 explain/evaluate 一致性、UTF-16 解码、管道实例忙时的连接重试、`--since` 解析用例）。
+- 208 passed（新增 explain/evaluate 一致性、UTF-16 解码、管道实例忙时的连接重试、`--since` 解析、1MB 截断端到端用例）。
 
 
 ## [1.4.2] - 2026-10-21
