@@ -37,8 +37,8 @@
 | `conduit_job` | 后台作业：查看 / 等待 / 终止 |
 
 没有 MCP 时用命令行。`Conduit` 由安装脚本部署到 `C:\Windows\Conduit.cmd`，全局可用；
-开发期想跑仓库里刚构建的那个，用 `D:\Kiln\bin\cdt.cmd`（等价，指向
-`D:\Kiln\Conduit\target\release\Conduit.exe`）。
+开发期想跑仓库里刚构建的那个，用 `D:\compile\Conduit\target\release\Conduit.exe`
+（或 `D:\Kiln\bin\cdt.cmd`，它指向成品目录 `D:\Kiln\Conduit\Conduit.exe`）。
 
 ```bat
 Conduit exec sc.exe create MySvc binPath= "C:\path\svc.exe" start= auto
