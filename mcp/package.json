@@ -1,0 +1,14 @@
+{
+  "name": "conduit-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "把 Conduit 的 SYSTEM 提权执行、策略判定、审计查询、后台作业暴露成 MCP 工具，供 DeepSeek Harness / WorkBuddy / Trae / 豆包 等支持 MCP 的宿主直接调用",
+  "main": "index.js",
+  "bin": {
+    "conduit-mcp": "index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

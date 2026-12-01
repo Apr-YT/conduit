@@ -680,6 +680,7 @@ Conduit/
 ├── .cargo/config.toml   # 构建配置（单一事实来源）
 ├── build.rs / build.sh / build.ps1
 ├── scripts/             # 一键脚本（doctor / build / test / install / uninstall）
+├── mcp/                 # MCP 桥（stdio）：把 CLI 暴露成 conduit_* 工具，Node 零依赖
 └── .github/workflows/ci.yml
 ```
 
