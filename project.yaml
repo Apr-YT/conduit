@@ -6,8 +6,8 @@ verify: cargo test --release --target x86_64-pc-windows-gnu
 status: active
 memory_version: L2
 last_reconciled: 2026-12-04
-current_task: l2b-check-sync
-handoff: docs/handoff/l2b-check-sync.md
+current_task: l2c-session-end-write
+handoff: docs/handoff/l2c-session-end-write.md
 config_paths: ".cargo/config.toml"
 env_example: ""
 public_paths: "src/protocol.rs, src/server.rs"

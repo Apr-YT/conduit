@@ -11,6 +11,12 @@
   的文件却没动 `docs_to_update`、或改 `config_paths` 却没更新 `env_example` 时
   返回 1 并列出漏项；默认对比「未提交改动 + 最近一次提交」，`--base <ref>` 可指定
   基准。非 git 项目跳过。已接入 `scripts/session.sh end`。
+- `scripts/session.sh end` 的收尾记录改为结构化追加：`## 收尾记录` 父段下按
+  `### <时间>` 累加子段，机器能确定的部分（变更清单、check-sync 结论、可选
+  verify 结果）由脚本填好，只留「未决问题 / 下一步」两行给人补。新增
+  `--yes`（跳过 `yes` 确认，管道与 agent 场景用；同一分钟重复 `--write`
+  判定为幂等，不再堆出多个同名标题）和 `--verify`（跑 `project.yaml` 的
+  `verify` 命令，记录退出码与结果行）。
 
 ### Fixed
 

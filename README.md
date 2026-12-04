@@ -475,7 +475,7 @@ Conduit config path       # 各文件位置
 | `install.ps1` | 安装或更新，自动请求 UAC，安装后自检 | 是（自动提权） | 是 |
 | `uninstall.ps1` | 卸载，默认先备份配置与日志 | 是（自动提权） | 是 |
 | `dev.ps1` | 统一入口，透传到上面五个脚本 | 取决于动作 | 取决于动作 |
-| `session.sh` | 对话事务：`start` 输出 context pack（只读），`end` 打收尾草稿 | 否 | 否 |
+| `session.sh` | 对话事务：`start` 输出 context pack（只读），`end` 打收尾草稿；`--write` 追加收尾记录，`--yes` 免确认，`--verify` 顺带跑验证命令并记录结果 | 否 | 否 |
 | `check-sync.sh` | 收尾一致性检查：改了公共文件/配置却没同步文档时告警 | 否 | 否 |
 
 `session.sh` 与 `check-sync.sh` 是 Git Bash 脚本，用

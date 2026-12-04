@@ -2,8 +2,11 @@
 # 会话事务：给新会话一份可直接用的 context pack；收尾时出 handoff 草稿。
 #
 # 用法：
-#   scripts/session.sh start <project> [task]      只读，不改任何文件
-#   scripts/session.sh end   <project> [--write]   草稿打到 stdout；--write 追加进 handoff 前要确认
+#   scripts/session.sh start <project> [task]                只读，不改任何文件
+#   scripts/session.sh end   <project> [--write [--yes] [--verify]]
+#     end 默认只打草稿；--write 追加进 handoff，默认要输入 yes 确认；
+#     --yes 跳过确认（管道/agent 场景）；--verify 顺带跑 project.yaml 的 verify
+#     命令并把退出码与结果行记进收尾记录。
 #
 # 退出码：0 正常 / 1 用法错 / 2 环境不对（非 Git Bash）/ 3 缺关键文件 / 4 用户取消
 
@@ -18,8 +21,11 @@ MEM_ROOT=$(cd "$SELF_DIR/.." && pwd -P)
 usage() {
   cat <<'EOF'
 用法:
-  scripts/session.sh start <project> [task]      输出 context pack（只读）
-  scripts/session.sh end   <project> [--write]   输出 handoff 草稿
+  scripts/session.sh start <project> [task]                    输出 context pack（只读）
+  scripts/session.sh end   <project> [--write [--yes] [--verify]]
+    --write   把收尾记录追加进 handoff（默认要输入 yes 确认）
+    --yes     跳过确认，直接写
+    --verify  跑 project.yaml 的 verify 命令，结果记进收尾记录
 任务名默认取 docs/handoff/CURRENT 第一行。
 EOF
   exit "${1:-1}"
@@ -30,9 +36,13 @@ PROJ=${2:-}
 shift 2 2>/dev/null || true
 ARG_TASK=""
 WRITE=0
+YES=0
+VERIFY=0
 for a in "$@"; do
   case "$a" in
-    --write) WRITE=1 ;;
+    --write)  WRITE=1 ;;
+    --yes)    YES=1 ;;
+    --verify) VERIFY=1 ;;
     *) ARG_TASK=$a ;;
   esac
 done
@@ -152,7 +162,8 @@ do_start() {
 # ---------- end ----------
 
 do_end() {
-  local task hand tmp st amp
+  local task hand tmp st ts cs_out cs_rc cs_last vf_cmd vf_tmp vf_rc vf_last \
+        vf_lines record ans
 
   if [ -n "$ARG_TASK" ]; then
     task=$ARG_TASK
@@ -163,66 +174,95 @@ do_end() {
     exit 3
   fi
   hand="$MEM_ROOT/docs/handoff/$task.md"
+  ts=$(date '+%Y-%m-%d %H:%M')
 
   printf '\n########## %s 收尾草稿 ##########\n' "$PROJ"
   printf '任务     : %s\n' "$task"
+  printf '时间     : %s\n' "$ts"
   printf 'handoff  : %s\n' "$(show_path "$hand")"
   [ -f "$hand" ] || printf '注意     : 文件不存在，--write 会新建\n'
 
   printf '\n===== 变更 =====\n'
   if [ "$(mem_vcs "$MEM_ROOT")" = "git" ]; then
     st=$(mg -c core.quotePath=false status --short 2>/dev/null)
-    if [ -z "$st" ]; then printf '(工作区干净)\n'; else printf '%s\n' "$st"; fi
+    if [ -z "$st" ]; then printf '(工作区干净)\n'; st='(工作区干净)'; else printf '%s\n' "$st"; fi
     printf '\n-- diff --stat --\n'
     mg -c core.quotePath=false diff --stat 2>/dev/null || printf '(无)\n'
   else
     printf '(非 git 项目，用快照)\n'
-    mem_snapshot "$MEM_ROOT" | wc -l | sed 's/^/文件数: /'
+    st=$(mem_snapshot "$MEM_ROOT" | wc -l | sed 's/^/文件数: /')
+    printf '%s\n' "$st"
   fi
-
-  printf '\n===== 待填的 handoff 段落 =====\n'
-  cat <<EOF
-## 验证结果
-跑了什么命令、输出是什么。没跑就写「未跑」。
-
-## 未决问题
-
-## 下一步
-一条，可执行。
-EOF
 
   printf '\n===== check-sync =====\n'
   if [ -x "$MEM_ROOT/scripts/check-sync.sh" ]; then
-    "$MEM_ROOT/scripts/check-sync.sh"
-    printf 'check-sync 退出码: %s\n' "$?"
+    cs_out=$("$MEM_ROOT/scripts/check-sync.sh" 2>&1); cs_rc=$?
+    printf '%s\n' "$cs_out"
+    cs_last=$(printf '%s\n' "$cs_out" | tail -1)
+    cs_last=${cs_last#check-sync: }
+    vf_lines="- check-sync：${cs_last}（退出码 ${cs_rc}）"
   else
-    printf 'scripts/check-sync.sh 不存在，跳过（接 L2b 后启用）\n'
+    printf 'scripts/check-sync.sh 不存在，跳过\n'
+    vf_lines="- check-sync：脚本不存在，跳过"
   fi
 
-  if [ "$WRITE" = "1" ]; then
-    tmp=$(mktemp) || { printf 'mktemp 失败\n' >&2; exit 1; }
-    {
-      if [ -f "$hand" ]; then cat "$hand"; else printf '# %s\n\n> 状态：进行中\n> 更新：%s\n' "$task" "$(date '+%Y-%m-%d %H:%M')"; fi
-      printf '\n---\n\n## 本次收尾（%s）\n\n' "$(date '+%Y-%m-%d %H:%M')"
-      printf '变更：\n```\n'
-      if [ "$(mem_vcs "$MEM_ROOT")" = "git" ]; then mg -c core.quotePath=false status --short 2>/dev/null; else mem_snapshot "$MEM_ROOT" | wc -l; fi
-      printf '```\n'
-    } > "$tmp"
-
-    printf '\n===== 将追加的内容 =====\n'
-    diff -u "$hand" "$tmp" 2>/dev/null | sed -n '1,60p' || cat "$tmp"
-    printf '\n把上面的内容合进 handoff？输入 yes 继续：'
-    read -r ans
-    if [ "$ans" = "yes" ]; then
-      cp "$tmp" "$hand"
-      printf '已写入 %s\n' "$hand"
+  if [ "$VERIFY" = "1" ]; then
+    vf_cmd=$(mem_cfg verify)
+    if [ -z "$vf_cmd" ]; then
+      printf '\n===== verify =====\nproject.yaml 未配置 verify，跳过\n'
+      vf_lines="$vf_lines
+- verify：project.yaml 未配置 verify 命令，跳过"
     else
-      printf '已取消，%s 未改动\n' "$hand"
-      rm -f "$tmp"
-      exit 4
+      printf '\n===== verify =====\n%s\n' "$vf_cmd"
+      vf_tmp=$(mktemp) || { printf 'mktemp 失败\n' >&2; exit 1; }
+      ( cd "$MEM_ROOT" && sh -c "$vf_cmd" ) > "$vf_tmp" 2>&1; vf_rc=$?
+      vf_last=$(grep -m1 'test result:' "$vf_tmp" 2>/dev/null || tail -1 "$vf_tmp")
+      vf_last=$(printf '%s' "$vf_last" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+      printf 'verify 退出码: %s\n' "$vf_rc"
+      if [ "$vf_rc" -ne 0 ]; then
+        printf 'verify 失败，末尾 20 行：\n'
+        tail -20 "$vf_tmp" | sed 's/^/  /'
+      else
+        printf 'verify 结果行: %s\n' "$vf_last"
+      fi
+      vf_lines="$vf_lines
+- verify：\`$vf_cmd\` → 退出码 ${vf_rc}；结果行 \`${vf_last}\`"
+      rm -f "$vf_tmp"
     fi
+  fi
+
+  # 这是要追加进 handoff 的正文：机器能确定的填好，人补的两行留空。
+  record=$(printf '### %s\n\n变更：\n```\n%s\n```\n\n验证（机器填）：\n%s\n\n待补（人填）：\n- 未决问题：\n- 下一步：\n' \
+    "$ts" "$st" "$vf_lines")
+
+  if [ "$WRITE" = "1" ]; then
+    if [ -f "$hand" ] && grep -qxF "### $ts" "$hand"; then
+      printf '\n%s 已有同分钟的收尾记录，跳过写入（handoff 未改动）\n' "$ts"
+      exit 0
+    fi
+    printf '\n===== 将追加的内容 =====\n%s\n' "$record"
+    if [ "$YES" != "1" ]; then
+      printf '\n把上面的内容合进 handoff？输入 yes 继续：'
+      read -r ans
+      if [ "$ans" != "yes" ]; then
+        printf '已取消，%s 未改动\n' "$hand"
+        exit 4
+      fi
+    fi
+    tmp=$(mktemp) || { printf 'mktemp 失败\n' >&2; exit 1; }
+    if [ -f "$hand" ]; then cat "$hand" > "$tmp"; else
+      printf '# %s\n\n> 状态：进行中\n> 更新：%s\n' "$task" "$ts" > "$tmp"
+    fi
+    # 原文件末尾无换行时补一个，免得新标题粘在最后一行
+    [ -s "$tmp" ] && [ -n "$(tail -c1 "$tmp")" ] && printf '\n' >> "$tmp"
+    if ! grep -qxF '## 收尾记录' "$tmp"; then
+      printf '\n---\n\n## 收尾记录\n\n' >> "$tmp"
+    fi
+    printf '%s\n' "$record" >> "$tmp"
+    cp "$tmp" "$hand" && printf '\n已写入 %s\n' "$hand"
     rm -f "$tmp"
   else
+    printf '\n===== 将追加的内容（草稿）=====\n%s\n' "$record"
     printf '\n以上为草稿，未写入文件。加 --write 才会追加进 handoff。\n'
   fi
 }

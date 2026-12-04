@@ -50,10 +50,11 @@ docs/handoff/*                 验收记录、L2b 交接、CURRENT 与 project.y
 
 ## 未决问题
 
-- `session.sh end --write` 仍只追加「变更清单」，验证结果/未决问题段落靠人填
-  （沿用 l2a 的待定项，等 `--write` 再用两次再定）。
-- check-sync 默认把「最近一次提交」计入变更集：提交里夹带文档改动就算同步，
-  粒度偏粗。是否只看工作区、或在收尾时先 commit 再 `--base HEAD`，用过两次再定。
+- ~~`session.sh end --write` 只追加「变更清单」，验证结果/未决问题靠人填~~：
+  已由 `l2c-session-end-write` 处理。机器段（变更 / check-sync / 可选 verify）机填，
+  人只补「未决问题 / 下一步」两行。
+- check-sync 默认把「最近一次提交」计入变更集，粒度偏粗。保留现状：只看工作区会漏掉
+  「提交完才收尾」的情况，两种都覆盖更稳；要精确基线就显式 `--base <ref>`。
 
 ## 授权边界
 
