@@ -112,10 +112,10 @@ do_start() {
   sep '5. 工作区'
   if [ "$(mem_vcs "$MEM_ROOT")" = "git" ]; then
     local st
-    st=$(mg status --short 2>/dev/null)
+    st=$(mg -c core.quotePath=false status --short 2>/dev/null)
     if [ -z "$st" ]; then printf '干净，无未提交改动\n'; else printf '%s\n' "$st"; fi
     printf '\n-- git diff --stat --\n'
-    mg diff --stat 2>/dev/null | sed 's/$//' || printf '(无)\n'
+    mg -c core.quotePath=false diff --stat 2>/dev/null | sed 's/$//' || printf '(无)\n'
   else
     printf '非 git 项目：改用文件快照\n'
     mem_snapshot "$MEM_ROOT" | wc -l | sed 's/^/文件数: /'
@@ -152,10 +152,10 @@ do_end() {
 
   printf '\n===== 变更 =====\n'
   if [ "$(mem_vcs "$MEM_ROOT")" = "git" ]; then
-    st=$(mg status --short 2>/dev/null)
+    st=$(mg -c core.quotePath=false status --short 2>/dev/null)
     if [ -z "$st" ]; then printf '(工作区干净)\n'; else printf '%s\n' "$st"; fi
     printf '\n-- diff --stat --\n'
-    mg diff --stat 2>/dev/null || printf '(无)\n'
+    mg -c core.quotePath=false diff --stat 2>/dev/null || printf '(无)\n'
   else
     printf '(非 git 项目，用快照)\n'
     mem_snapshot "$MEM_ROOT" | wc -l | sed 's/^/文件数: /'
@@ -186,7 +186,7 @@ EOF
       if [ -f "$hand" ]; then cat "$hand"; else printf '# %s\n\n> 状态：进行中\n> 更新：%s\n' "$task" "$(date '+%Y-%m-%d %H:%M')"; fi
       printf '\n---\n\n## 本次收尾（%s）\n\n' "$(date '+%Y-%m-%d %H:%M')"
       printf '变更：\n```\n'
-      if [ "$(mem_vcs "$MEM_ROOT")" = "git" ]; then mg status --short 2>/dev/null; else mem_snapshot "$MEM_ROOT" | wc -l; fi
+      if [ "$(mem_vcs "$MEM_ROOT")" = "git" ]; then mg -c core.quotePath=false status --short 2>/dev/null; else mem_snapshot "$MEM_ROOT" | wc -l; fi
       printf '```\n'
     } > "$tmp"
 
