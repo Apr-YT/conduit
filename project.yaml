@@ -1,0 +1,15 @@
+id: Conduit
+path: D:\compile\Conduit
+stack: rust
+vcs: git
+verify: cargo test --release --target x86_64-pc-windows-gnu
+status: active
+memory_version: L0
+last_reconciled: 2026-12-04
+current_task: l0-bootstrap
+handoff: docs/handoff/l0-bootstrap.md
+config_paths: ".cargo/config.toml"
+env_example: ""
+public_paths: "src/protocol.rs, src/server.rs"
+docs_to_update: "README.md, docs/项目结构说明.md"
+max_in_progress: 1
