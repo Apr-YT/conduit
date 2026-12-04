@@ -4,10 +4,10 @@ stack: rust
 vcs: git
 verify: cargo test --release --target x86_64-pc-windows-gnu
 status: active
-memory_version: L0
+memory_version: L2
 last_reconciled: 2026-12-04
-current_task: l0-bootstrap
-handoff: docs/handoff/l0-bootstrap.md
+current_task: l2b-check-sync
+handoff: docs/handoff/l2b-check-sync.md
 config_paths: ".cargo/config.toml"
 env_example: ""
 public_paths: "src/protocol.rs, src/server.rs"

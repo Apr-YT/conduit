@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/check-sync.sh`：收尾一致性检查。改 `project.yaml` 里 `public_paths`
+  的文件却没动 `docs_to_update`、或改 `config_paths` 却没更新 `env_example` 时
+  返回 1 并列出漏项；默认对比「未提交改动 + 最近一次提交」，`--base <ref>` 可指定
+  基准。非 git 项目跳过。已接入 `scripts/session.sh end`。
+
+### Fixed
+
+- 修 `set_dir_acl_strips_inherited_users_write` 的误报：旧断言对整行做
+  `contains("Users") && contains("AD")`，Administrator 身份下临时路径
+  `C:\Users\ADMINI~1\...` 同时命中 `Users` 与 `AD`，在实现完全正确时误报安全回归。
+  改为按 icacls 的「主体:权限」段解析，只对括号组内的权限 token 判定。
+  变异验证：把实现改回 `/inheritance:e` 后该测试仍 FAILED。
+
 
 ## [1.5.0] - 2026-12-01
 
