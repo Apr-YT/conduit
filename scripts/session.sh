@@ -48,10 +48,34 @@ show_path() { cygpath -w "$1" 2>/dev/null || printf '%s\n' "$1"; }
 # ---------- start ----------
 
 do_start() {
-  local id branch task hand
+  local id branch task hand auth
+
+  # 先定位任务：第 0 段的授权边界和第 3 段都要用
+  if [ -n "$ARG_TASK" ]; then
+    task=$ARG_TASK
+  elif [ -f "$MEM_ROOT/docs/handoff/CURRENT" ]; then
+    task=$(head -1 "$MEM_ROOT/docs/handoff/CURRENT" | tr -d '\r')
+  else
+    task=""
+  fi
+  hand="$MEM_ROOT/docs/handoff/$task.md"
 
   printf '\n########## %s context pack ##########\n' "$PROJ"
   printf '生成时间：%s\n' "$(date '+%Y-%m-%d %H:%M')"
+
+  sep '0. 开工约束'
+  printf '先复述三件事，等对方确认后再动手：\n'
+  printf '  1) 这个项目在做什么\n  2) 当前任务是什么\n  3) 下一步那一件事\n'
+  printf '不要跳过确认直接改文件。\n'
+  auth=""
+  if [ -n "$task" ] && [ -f "$hand" ]; then
+    auth=$(awk '/^## 授权边界/{f=1;next} /^## /{f=0} f' "$hand" | sed '/^$/d')
+  fi
+  if [ -n "$auth" ]; then
+    printf '本任务授权边界：\n%s\n' "$auth"
+  else
+    printf '本任务未声明授权边界，默认只读：改任何文件前先说明并等确认。\n'
+  fi
 
   sep '1. 项目身份'
   id=$(mem_cfg id)
@@ -80,12 +104,7 @@ do_start() {
   fi
 
   sep '3. 当前任务'
-  if [ -n "$ARG_TASK" ]; then
-    task=$ARG_TASK
-  elif [ -f "$MEM_ROOT/docs/handoff/CURRENT" ]; then
-    task=$(head -1 "$MEM_ROOT/docs/handoff/CURRENT" | tr -d '\r')
-  else
-    task=""
+  if [ -z "$task" ]; then
     gap "docs/handoff/CURRENT 不存在"
     printf '缺少 docs/handoff/CURRENT，需人工确认\n'
   fi

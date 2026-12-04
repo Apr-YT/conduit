@@ -55,6 +55,10 @@ docs/handoff/*                 验收记录、L2b 交接、CURRENT 与 project.y
 - check-sync 默认把「最近一次提交」计入变更集：提交里夹带文档改动就算同步，
   粒度偏粗。是否只看工作区、或在收尾时先 commit 再 `--base HEAD`，用过两次再定。
 
+## 授权边界
+
+只读。要改 `src/` 或 `scripts/` 先说明理由并等确认；改 `docs/` 可以直接做。
+
 ## 下一步
 
 下次收尾时用 `scripts/session.sh end Conduit --write` 实跑两次，按实际手感决定
