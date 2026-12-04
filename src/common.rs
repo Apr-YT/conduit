@@ -1245,6 +1245,76 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).to_string()
     }
 
+    /// 写类权限位（icacls 权限缩写）。
+    const WRITE_BITS: [&str; 4] = ["WD", "AD", "WEA", "WA"];
+
+    /// 行尾连续的 `(...)` 权限组从哪个字节开始；行尾不是权限组时返回 None。
+    fn perms_start(line: &str) -> Option<usize> {
+        let bytes = line.trim_end().as_bytes();
+        if bytes.last() != Some(&b')') {
+            return None;
+        }
+        let mut i = bytes.len();
+        while i > 0 && bytes[i - 1] == b')' {
+            let mut depth = 0usize;
+            let mut j = i;
+            while j > 0 {
+                j -= 1;
+                match bytes[j] {
+                    b')' => depth += 1,
+                    b'(' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let inner = bytes
+                .get(j + 1..i.saturating_sub(1))
+                .and_then(|b| std::str::from_utf8(b).ok())?;
+            if !inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == ',' || c == ' ')
+            {
+                return None;
+            }
+            i = j;
+        }
+        Some(i)
+    }
+
+    /// 解析一行 icacls 输出为 `(主体段, 权限 token)`。
+    ///
+    /// ⚠ 不要用 `line.contains("Users") && line.contains("AD")` 判写权限：
+    /// 首行是 `<目录> <主体>:(...)`，临时目录 `C:\Users\ADMINI~1\...` 同时含
+    /// `Users` 与 `AD`，会在实现完全正确时误报安全回归（本机 Administrator
+    /// 身份实测踩过，2026-12-04）。主体判定一律用后缀匹配。
+    fn parse_ace_line(line: &str) -> Option<(String, Vec<String>)> {
+        let t = line.trim_end();
+        let p = perms_start(t)?;
+        // 权限段前紧邻主体名与分隔冒号（`<主体>:(...)`），先剥掉冒号再判主体。
+        let head = t[..p]
+            .trim_end()
+            .trim_end_matches(':')
+            .trim_end()
+            .to_string();
+        let mut perms: Vec<String> = Vec::new();
+        let mut rest = &t[p..];
+        while let Some(open) = rest.find('(') {
+            let close = rest[open..].find(')')? + open;
+            for tok in rest[open + 1..close].split(',') {
+                let tok = tok.trim();
+                if !tok.is_empty() {
+                    perms.push(tok.to_string());
+                }
+            }
+            rest = &rest[close + 1..];
+        }
+        Some((head, perms))
+    }
+
     /// 取当前用户的 `DOMAIN\user` 形式名（与 icacls 输出中的显示形式一致）。
     /// 用 `whoami`（无参数）取，是本机唯一无需额外依赖的方式。
     fn current_user_name() -> Option<String> {
@@ -1290,9 +1360,15 @@ mod tests {
 
         // 2) 确认前提成立：子目录确实继承了 Users 写权限（含 (I) 标记）
         let before = icacls_show(&child);
-        let inherited_write = before
-            .lines()
-            .any(|l| l.contains("Users") && l.contains("(I)") && (l.contains("WD") || l.contains("AD")));
+        let inherited_write = before.lines().any(|l| {
+            parse_ace_line(l)
+                .map(|(head, perms)| {
+                    head.ends_with("Users")
+                        && perms.iter().any(|p| p == "I")
+                        && perms.iter().any(|p| WRITE_BITS.contains(&p.as_str()))
+                })
+                .unwrap_or(false)
+        });
         assert!(
             inherited_write,
             "测试前提不成立：子目录未继承到 Users 写权限，本测试失去意义。\n实际 ACL:\n{before}"
@@ -1304,8 +1380,12 @@ mod tests {
         // 4) 断言：Users 不再持有任何写权限位（WD/AD/WEA/WA/写类权限）
         let after = icacls_show(&child);
         let users_has_write = after.lines().any(|l| {
-            l.contains("Users")
-                && (l.contains("WD") || l.contains("AD") || l.contains("WEA") || l.contains("WA"))
+            parse_ace_line(l)
+                .map(|(head, perms)| {
+                    head.ends_with("Users")
+                        && perms.iter().any(|p| WRITE_BITS.contains(&p.as_str()))
+                })
+                .unwrap_or(false)
         });
         assert!(
             !users_has_write,
@@ -1314,9 +1394,13 @@ mod tests {
         );
 
         // 5) 断言：SYSTEM 仍为完全控制（不能把服务自己锁在外面）
-        let sys_full = after
-            .lines()
-            .any(|l| l.contains("SYSTEM") && l.contains("(F)"));
+        let sys_full = after.lines().any(|l| {
+            parse_ace_line(l)
+                .map(|(head, perms)| {
+                    head.ends_with("SYSTEM") && perms.iter().any(|p| p == "F")
+                })
+                .unwrap_or(false)
+        });
         assert!(
             sys_full,
             "修复过度：SYSTEM 失去完全控制，服务将无法写日志/令牌。\n实际 ACL:\n{after}"
@@ -1336,8 +1420,14 @@ mod tests {
             .expect("测试环境应能取到当前用户名")
             .to_lowercase();
         let user_readable = after.lines().any(|l| {
-            let low = l.to_lowercase();
-            low.contains(&user_name) && l.contains("(R)")
+            parse_ace_line(l)
+                .map(|(head, perms)| {
+                    let h = head.to_lowercase();
+                    // 首行是「目录 + 空格 + 主体」，主体本身含 `域\名`，
+                    // 所以直接后缀比较，不要要求前导反斜杠。
+                    h.ends_with(&user_name) && perms.iter().any(|p| p == "R")
+                })
+                .unwrap_or(false)
         });
         assert!(
             user_readable,
