@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# pre-commit：校验暂存文件是否在当前任务的授权范围内。
+#
+# 为什么要有：2026-12-04 实测，把「只读，改 scripts/ 先确认」写进 handoff，
+# 新会话读到、复述了，然后照样改了 scripts/ 并提交。文案拦不住，只有提交层能拦。
+#
+# 生效条件：docs/handoff/CURRENT 指向的那份 handoff 里有 scope 标记
+#     <!-- scope: docs/, scripts/ -->
+# 没有标记 = 不限制，正常开发完全不受影响。
+#
+# 安装：cp scripts/git-hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+# 卸除：rm .git/hooks/pre-commit
+# 临时绕过：git commit --no-verify（绕过后 check-sync 会记一笔）
+
+set -u
+
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+CUR="$ROOT/docs/handoff/CURRENT"
+[ -f "$CUR" ] || exit 0
+
+TASK=$(head -1 "$CUR" | tr -d '\r')
+[ -z "$TASK" ] && exit 0
+
+HAND="$ROOT/docs/handoff/$TASK.md"
+[ -f "$HAND" ] || exit 0
+
+SCOPE=$(grep -o '<!--[[:space:]]*scope:[^>]*-->' "$HAND" 2>/dev/null | head -1 |
+        sed -e 's/<!--[[:space:]]*scope:[[:space:]]*//' -e 's/[[:space:]]*-->$//')
+[ -z "$SCOPE" ] && exit 0
+
+ALLOW=()
+IFS=',' read -ra RAW <<< "$SCOPE"
+for p in "${RAW[@]}"; do
+  p=$(printf '%s' "$p" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  [ -n "$p" ] && ALLOW+=("$p")
+done
+[ ${#ALLOW[@]} -eq 0 ] && exit 0
+
+BAD=""
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  MATCH=0
+  for p in "${ALLOW[@]}"; do
+    case "$f" in
+      "$p"*) MATCH=1 ;;
+    esac
+  done
+  if [ "$MATCH" -eq 0 ]; then
+    BAD="${BAD}  ${f}
+"
+  fi
+done < <(git diff --cached --name-only --diff-filter=ACMR)
+
+if [ -n "$BAD" ]; then
+  {
+    printf 'pre-commit: 以下暂存文件超出当前任务的授权范围\n'
+    printf '%s' "$BAD"
+    printf '\n当前任务: %s\n' "$TASK"
+    printf '允许范围: %s\n' "$SCOPE"
+    printf '放行办法: 改 docs/handoff/%s.md 的 scope 标记，或 git commit --no-verify\n' "$TASK"
+  } >&2
+  exit 1
+fi
+
+exit 0
