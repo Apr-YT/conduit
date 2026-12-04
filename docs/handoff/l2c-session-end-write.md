@@ -58,6 +58,8 @@ project.yaml                    current_task / handoff 同步
 
 ## 授权边界
 
+<!-- scope: docs/, scripts/ -->
+
 `scripts/`、`docs/`、`project.yaml` 可改；动 `src/` 先说明理由并等确认。
 
 ---
