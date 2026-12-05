@@ -1,8 +1,8 @@
 # l3-security-hardening
 
 > 状态：进行中（帧层已抽出并在 WSL 上跑通 fuzz；`explain` 校验与 `policy-check` 已部署；
-> 格式检查已并入 `scripts\test.ps1`）
-> 更新：2026-12-06 04:42
+> 格式检查已并入 `scripts\test.ps1`；八条错写成 allow 的 confirm 规则已修正并部署）
+> 更新：2026-12-06 05:52
 
 ## 当前目标
 
@@ -1033,3 +1033,35 @@ workspace 里的 `fuzz/fuzz_targets/framing.rs`；格式不合规整体 `exit 1`
 只是按 `cargo fmt` 的错误文本判定的。
 
 未部署：本轮只改脚本与文档，`src/` 无改动，产物与已部署版一致。
+
+### 2026-12-06 05:52
+
+变更：`scripts\policy-check.ps1`、`CHANGELOG.md`、本文件；部署侧
+`C:\ProgramData\Conduit\policy.toml`（13,605B，SHA256 `CDE30785…5A485EFE0`）与
+`D:\compile\Conduit\target\policy.hardened.toml` 同步。
+
+实情：八条规则的 `id` 与 `note` 写着「需确认」，`decision` 是 `allow`——
+`explain sc stop Conduit` 直接返回 `allow (rule:confirm-sc)`，`reg delete …` 同样。
+三份副本（部署文件、`state\policy.last-good.toml`、本地 hardened 副本）一致，
+说明不是加载失败，是策略本身写错。这批规则覆盖服务控制、注册表、防火墙、计划任务、
+取得所有权、改 ACL、引导配置、重启服务，等于 AI 可以直接把 SYSTEM 服务停掉、
+删注册表、放开目录权限。
+
+处理：八条 `decision` 改 `confirm`（`confirm-diskpart` 保持原样，内置
+`builtin:destructive` 已先挡）；备份 `policy.toml.bak-20261206-055121`（13,589B）；
+`sc stop` / `start` 重启服务使策略生效。
+
+验证（机器填）：
+- `sc stop Conduit` → `confirm (rule:confirm-sc)`
+- `reg delete HKLM\SOFTWARE\X /f` → `confirm (rule:confirm-reg)`
+- `takeown /f …` → `confirm (rule:confirm-takeown)`
+- `icacls C:\ProgramData\Conduit /grant Everyone:F` → `deny (builtin:self-protect)`
+- `netsh advfirewall …` / `schtasks /create …` / `bcdedit …` / `sc delete …`
+  → `deny (builtin:destructive)`（内置保护优先于规则，符合判定顺序）
+- 未知程序 `brokenapp.exe` → `confirm (default)`，默认闸未动
+- `policy-check.ps1` 13 例全 PASS；`doctor` 九项全绿（规则 67）；`pending` 为空
+
+未验证：`confirm-restart-service`（`op = "restart_service"`）没有走 `explain`
+的 argv 路径，只能用实际重启请求验证，本轮未做。
+
+未做：`default_decision` 仍是 `confirm`。用户考虑过改成 `allow`，先修这八条再定。

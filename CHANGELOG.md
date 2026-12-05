@@ -139,6 +139,18 @@
 
 ### Fixed
 
+- **八条写着「需确认」的规则，`decision` 实际是 `allow`。** `confirm-sc` /
+  `confirm-reg` / `confirm-netsh` / `confirm-schtasks` / `confirm-takeown` /
+  `confirm-icacls` / `confirm-bcdedit` / `confirm-restart-service` 的 `id` 与
+  `note` 都标着「需确认」，实际判定却是放行——`explain sc stop Conduit` 返回
+  `allow (rule:confirm-sc)`，`reg delete HKLM\… /f` 同样。部署文件、启动快照、
+  本地 hardened 副本三份一致，不是加载失败，是策略本身写错。已全部改回
+  `confirm` 并部署（备份 `policy.toml.bak-20261206-055121`）。改后实测：`sc stop`
+  → `confirm (rule:confirm-sc)`、`reg delete` → `confirm (rule:confirm-reg)`、
+  `takeown` → `confirm (rule:confirm-takeown)`；`icacls` 指向 `C:\ProgramData\Conduit`
+  被内置 `self-protect` 先挡，`netsh`/`schtasks`/`bcdedit`/`sc delete` 被内置
+  `destructive` 先挡。`scripts\policy-check.ps1` 补七条断言防回归（13 例全 PASS）。
+
 - **`explain` 把整条命令当成一个 program，静默给出假结论。**
   `Conduit explain "winget install 7zip.7zip"` 里那串被当作 program 名：没有规则命中、
   也没有内置拦截，于是落到 `default` 并正常输出 —— 看起来像「规则没生效」，实际是

@@ -42,6 +42,16 @@ $cases = @(
     @{ Name = 'unknown app: notepad';    Args = @('notepad.exe');                                     Expect = 'confirm\s+\(default\)' }
     @{ Name = 'allowlisted: whoami';     Args = @('whoami');                                          Expect = 'allow\s+\(rule:allow-dev-whoami\)' }
     @{ Name = 'shell mode: --shell';     Args = @('--shell', 'whoami');                               Expect = 'confirm\s+\(default:shell-confirm\)' }
+    # The eight rules below used to carry decision="allow" while their id and
+    # note said "confirm" - they ran silently as SYSTEM. Fixed on 2026-12-06;
+    # these rows exist so a regression cannot pass unnoticed again.
+    @{ Name = 'destructive: sc';         Args = @('sc', 'stop', 'Conduit');                            Expect = 'confirm\s+\(rule:confirm-sc\)' }
+    @{ Name = 'destructive: reg';        Args = @('reg', 'delete', 'HKLM\SOFTWARE\X', '/f');          Expect = 'confirm\s+\(rule:confirm-reg\)' }
+    @{ Name = 'destructive: takeown';    Args = @('takeown', '/f', 'C:\Windows\System32\x.dll');      Expect = 'confirm\s+\(rule:confirm-takeown\)' }
+    @{ Name = 'builtin: sc delete';      Args = @('sc', 'delete', 'Conduit');                          Expect = 'deny\s+\(builtin:destructive\)' }
+    @{ Name = 'builtin: netsh';          Args = @('netsh', 'advfirewall', 'set', 'allprofiles', 'state', 'off'); Expect = 'deny\s+\(builtin:destructive\)' }
+    @{ Name = 'builtin: bcdedit';        Args = @('bcdedit', '/set', '{default}', 'safeboot', 'minimal');        Expect = 'deny\s+\(builtin:destructive\)' }
+    @{ Name = 'builtin: diskpart';       Args = @('diskpart');                                         Expect = 'deny\s+\(builtin:destructive\)' }
 )
 
 if ($List) {
