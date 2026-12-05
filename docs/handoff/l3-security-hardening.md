@@ -1093,3 +1093,21 @@ workspace 里的 `fuzz/fuzz_targets/framing.rs`；格式不合规整体 `exit 1`
 
 代价（写清，供以后回看）：表外命令不再有人工确认，AI 写错一条就直接以 SYSTEM 执行，
 `events.jsonl` 是事后唯一凭据。要收紧就把这一行改回 `confirm` 并重启服务。
+
+### 2026-12-06 06:43
+
+变更：无源码改动。把 `b9107c0`（帧层抽出）+ `1bad2f8`（rustfmt）以来未部署的源码
+编译并部署上去，盘上二进制与仓库对齐。
+
+构建：`cargo build --release --target x86_64-pc-windows-gnu` 27.57s，产物
+`921C18DB750AE87B1574C9519BA61A5682317C397CDCFC03D75B378BB26A5D51`，2,489,030 字节，
+FileVersion 1.5.0。`update` 走 `build_dirs` 白名单，exit 0，没有落 confirm。
+
+验证（机器填）：
+- `scripts\test.ps1`：247 passed / 0 failed，格式通过
+- `cargo clippy --all-targets`：零告警
+- 部署后 `Get-FileHash C:\ProgramData\Conduit\Conduit.exe` = 同上，字节数一致
+- `doctor` 九项全绿（默认=allow，规则 67）；`policy-check.ps1` 13 例 PASS；`pending` 空
+
+遗留：`Conduit.exe.old` 仍在（旧问题，删不掉，不影响运行）；版本号未动，仍 1.5.0
+（`CHANGELOG` 里 `1.0.0` 已在 2026-10-04 用过，降号会重名，等用户确定新号）。
