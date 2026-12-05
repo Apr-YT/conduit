@@ -164,10 +164,7 @@ impl OpKind {
 #[derive(Debug)]
 pub enum Action<'a> {
     /// 结构化操作（无 argv，仅带 target）
-    Op {
-        op: OpKind,
-        target: Option<&'a str>,
-    },
+    Op { op: OpKind, target: Option<&'a str> },
     /// 结构化 argv：程序 + 参数数组 + 可选工作目录
     Argv {
         program: &'a str,
@@ -222,11 +219,7 @@ impl Action<'_> {
                 push(&mut out, op.as_str().as_bytes());
                 push(&mut out, target.map(|t| t.as_bytes()).unwrap_or(b"-"));
             }
-            Action::Argv {
-                program,
-                args,
-                cwd,
-            } => {
+            Action::Argv { program, args, cwd } => {
                 push(&mut out, b"argv");
                 push(&mut out, program.as_bytes());
                 push(&mut out, &(args.len() as u64).to_le_bytes());
@@ -258,16 +251,13 @@ impl Action<'_> {
     }
 
     /// 用于审计与确认请求的可读描述（不含令牌；命令参数由调用方脱敏）
-    pub fn describe(&self) -> String {        match self {
+    pub fn describe(&self) -> String {
+        match self {
             Action::Op { op, target } => match target {
                 Some(t) => format!("op={} target={}", op.as_str(), t),
                 None => format!("op={}", op.as_str()),
             },
-            Action::Argv {
-                program,
-                args,
-                cwd,
-            } => format!(
+            Action::Argv { program, args, cwd } => format!(
                 "argv=[{}]{}",
                 std::iter::once(program.to_string())
                     .chain(args.iter().cloned())
@@ -412,11 +402,7 @@ impl Rule {
                     return false;
                 }
             }
-            Action::Argv {
-                program,
-                args,
-                cwd,
-            } => {
+            Action::Argv { program, args, cwd } => {
                 if let Some(want_path) = &self.program_path {
                     match norm_abs_path(want_path) {
                         Some(want) => {
@@ -690,7 +676,8 @@ impl Policy {
                 decided: !balanced_blocked,
                 rule_id: Some(format!("rule:{}", r.id)),
                 detail: if balanced_blocked {
-                    "命中 allow 规则，但 Balanced 模式下 cwd 不在 workspace_roots 内，降级为确认".into()
+                    "命中 allow 规则，但 Balanced 模式下 cwd 不在 workspace_roots 内，降级为确认"
+                        .into()
                 } else {
                     r.note.clone().unwrap_or_else(|| "命中自动允许规则".into())
                 },
@@ -789,7 +776,12 @@ impl Policy {
         }
 
         // ── 2. deny 规则：全部先扫，确保「禁止优先」是结构性保证 ──
-        for r in self.file.rules.iter().filter(|r| r.decision == Decision::Deny) {
+        for r in self
+            .file
+            .rules
+            .iter()
+            .filter(|r| r.decision == Decision::Deny)
+        {
             if r.matches(action) {
                 return Verdict::new(
                     Decision::Deny,
@@ -827,14 +819,16 @@ impl Policy {
         {
             if r.matches(action) {
                 // Balanced 模式额外硬约束：argv 必须落在 workspace_roots 内
-                if self.file.mode == Mode::Balanced && action.op_kind() == OpKind::RunArgv
-                    && !self.workspace_allows(action) {
-                        return Verdict::new(
-                            Decision::Confirm,
-                            format!("rule:{}", r.id),
-                            "Balanced 模式：工作目录不在 workspace_roots 内，需确认",
-                        );
-                    }
+                if self.file.mode == Mode::Balanced
+                    && action.op_kind() == OpKind::RunArgv
+                    && !self.workspace_allows(action)
+                {
+                    return Verdict::new(
+                        Decision::Confirm,
+                        format!("rule:{}", r.id),
+                        "Balanced 模式：工作目录不在 workspace_roots 内，需确认",
+                    );
+                }
                 return Verdict::new(
                     Decision::Allow,
                     format!("rule:{}", r.id),
@@ -964,7 +958,9 @@ fn builtin_deny(action: &Action<'_>, protected: &[PathBuf]) -> Option<(String, S
             if SHELL_HOSTS.contains(&base.as_str()) {
                 return Some((
                     "builtin:shell-host".into(),
-                    format!("拒绝经由 {base} 的间接执行（请改用结构化 argv 或经确认的 shell 请求）"),
+                    format!(
+                        "拒绝经由 {base} 的间接执行（请改用结构化 argv 或经确认的 shell 请求）"
+                    ),
                 ));
             }
             // 2) 下载器（certutil 的只读子命令放行，见下）
@@ -1048,7 +1044,9 @@ fn destructive_system_tool(base: &str, args: &[String]) -> Option<String> {
             Some(format!("{base} 删除备份/卷影副本会破坏可恢复性"))
         }
         // 审计日志清空
-        "wevtutil" if has("cl") || has("clear-log") => Some("清空 Windows 事件日志会破坏审计".into()),
+        "wevtutil" if has("cl") || has("clear-log") => {
+            Some("清空 Windows 事件日志会破坏审计".into())
+        }
         "auditpol" if has_any(&["/clear", "/remove"]) => Some("清除审计策略会破坏审计".into()),
         // 服务注册/删除 = 持久化
         "sc" if has_any(&["create", "delete", "config"]) => {
@@ -1065,7 +1063,9 @@ fn destructive_system_tool(base: &str, args: &[String]) -> Option<String> {
         // 注册表自启动点
         "reg"
             if has_any(&["add", "delete"])
-                && lower.iter().any(|a| a.contains("currentversion\\run") || a.contains("\\runonce")) =>
+                && lower
+                    .iter()
+                    .any(|a| a.contains("currentversion\\run") || a.contains("\\runonce")) =>
         {
             Some("写入自启动注册表项属持久化机制".into())
         }
@@ -1600,7 +1600,6 @@ impl PolicyFile {
         Ok(())
     }
 
-
     /// 默认的**个人高自主性**策略：开发工具链 argv 自动执行，破坏性操作仍需确认/被拒。
     ///
     /// 设计意图：日常开发（编译、测试、包管理、版本控制、系统信息查询）不打断用户；
@@ -1626,7 +1625,10 @@ impl PolicyFile {
 
         // ── 只读查询：永远自动允许 ──
         for (op, note) in [
-            (OpKind::QuerySystemInfo, "查询系统版本/CPU/内存/磁盘（只读）"),
+            (
+                OpKind::QuerySystemInfo,
+                "查询系统版本/CPU/内存/磁盘（只读）",
+            ),
             (OpKind::QueryService, "查询服务状态（只读）"),
             (OpKind::ReadStateFile, "读取明确允许的非敏感状态文件"),
         ] {
@@ -1647,29 +1649,92 @@ impl PolicyFile {
         // ── 开发工具链：argv 自动允许 ──
         // (program, 禁止出现的参数 token, 备注)
         let dev: &[(&str, &[&str], &str)] = &[
-            ("git", &["-c", "--exec-path", "--upload-pack"], "版本控制（禁配置注入/自定义传输程序）"),
-            ("cargo", &["install"], "Rust 构建/测试（install 会编译执行外部 crate）"),
+            (
+                "git",
+                &["-c", "--exec-path", "--upload-pack"],
+                "版本控制（禁配置注入/自定义传输程序）",
+            ),
+            (
+                "cargo",
+                &["install"],
+                "Rust 构建/测试（install 会编译执行外部 crate）",
+            ),
             ("rustc", &[], "Rust 编译器"),
             ("rustup", &[], "Rust 工具链"),
             ("rustfmt", &[], "Rust 格式化"),
             ("clippy-driver", &[], "Rust lint"),
-            ("node", &["-e", "--eval", "-p", "--print"], "Node 运行时（禁 -e 内联脚本）"),
-            ("npm", &["run", "run-script", "exec", "install", "i", "ci", "add", "link", "publish"], "npm 包管理（禁脚本执行/安装）"),
+            (
+                "node",
+                &["-e", "--eval", "-p", "--print"],
+                "Node 运行时（禁 -e 内联脚本）",
+            ),
+            (
+                "npm",
+                &[
+                    "run",
+                    "run-script",
+                    "exec",
+                    "install",
+                    "i",
+                    "ci",
+                    "add",
+                    "link",
+                    "publish",
+                ],
+                "npm 包管理（禁脚本执行/安装）",
+            ),
             ("pnpm", &[], "pnpm 包管理"),
             ("yarn", &[], "yarn 包管理"),
             ("python", &["-c"], "Python（禁 -c 内联）"),
             ("python3", &["-c"], "Python3（禁 -c 内联）"),
             ("py", &["-c"], "py 启动器（禁 -c 内联）"),
-            ("pip", &["install"], "pip 包管理（install 会执行包的 setup.py）"),
-            ("go", &["run", "generate", "install"], "Go 工具链（禁即时执行/代码生成）"),
+            (
+                "pip",
+                &["install"],
+                "pip 包管理（install 会执行包的 setup.py）",
+            ),
+            (
+                "go",
+                &["run", "generate", "install"],
+                "Go 工具链（禁即时执行/代码生成）",
+            ),
             ("dotnet", &["run"], ".NET CLI（禁即时运行项目）"),
             ("java", &[], "JVM"),
             ("javac", &[], "Java 编译器"),
-            ("mvn", &["-f", "--file", "-s", "--settings", "-gs", "--global-settings"], "Maven（禁指向外部 POM / settings，那是任意插件加载）"),
-            ("gradle", &["-b", "--build-file", "-I", "--init-script", "--settings-file"], "Gradle（禁指向外部构建脚本，Groovy 即任意代码）"),
-            ("cmake", &["-P"], "CMake（禁 -P 脚本模式，execute_process 即任意命令）"),
+            (
+                "mvn",
+                &[
+                    "-f",
+                    "--file",
+                    "-s",
+                    "--settings",
+                    "-gs",
+                    "--global-settings",
+                ],
+                "Maven（禁指向外部 POM / settings，那是任意插件加载）",
+            ),
+            (
+                "gradle",
+                &[
+                    "-b",
+                    "--build-file",
+                    "-I",
+                    "--init-script",
+                    "--settings-file",
+                ],
+                "Gradle（禁指向外部构建脚本，Groovy 即任意代码）",
+            ),
+            (
+                "cmake",
+                &["-P"],
+                "CMake（禁 -P 脚本模式，execute_process 即任意命令）",
+            ),
             ("ninja", &["-f"], "Ninja（禁指定外部构建文件）"),
-            ("make", &["-f", "--file", "--eval", "-E"], "make（禁指定外部 Makefile 与内联求值）"),
+            (
+                "make",
+                &["-f", "--file", "--eval", "-E"],
+                "make（禁指定外部 Makefile 与内联求值）",
+            ),
             ("msbuild", &[], "MSBuild"),
             ("cl", &[], "MSVC 编译器"),
             ("link", &[], "MSVC 链接器"),
@@ -1685,7 +1750,11 @@ impl PolicyFile {
             ("r2", &[], "radare2"),
             ("rabin2", &[], "radare2 信息提取"),
             ("7z", &[], "7-Zip 压缩/解压"),
-            ("tar", &["-I", "--use-compress-program", "--to-command"], "tar 归档（禁外部压缩/解包程序，那会执行任意二进制）"),
+            (
+                "tar",
+                &["-I", "--use-compress-program", "--to-command"],
+                "tar 归档（禁外部压缩/解包程序，那会执行任意二进制）",
+            ),
             ("ffmpeg", &[], "音视频转换"),
             ("magick", &[], "ImageMagick"),
             // 包管理器与驱动安装不在此列：它们会以 SYSTEM 执行包内脚本或改内核状态，
@@ -1731,10 +1800,26 @@ impl PolicyFile {
             ("confirm-diskpart", "diskpart", "磁盘管理：需确认"),
             // 包管理器与驱动安装：能力本身就是「以 SYSTEM 跑第三方脚本」，
             // 没有可安全放行的子命令，故整程序归入确认，不靠 arg_forbid 逐条枚举。
-            ("confirm-winget", "winget", "包装机会执行包内 install script（SYSTEM 身份）：需确认"),
-            ("confirm-choco", "choco", "Chocolatey 包脚本是 PowerShell，以 SYSTEM 执行：需确认"),
-            ("confirm-scoop", "scoop", "scoop 安装脚本以 SYSTEM 执行：需确认"),
-            ("confirm-pnputil", "pnputil", "驱动安装/删除改内核状态且不可逆：需确认"),
+            (
+                "confirm-winget",
+                "winget",
+                "包装机会执行包内 install script（SYSTEM 身份）：需确认",
+            ),
+            (
+                "confirm-choco",
+                "choco",
+                "Chocolatey 包脚本是 PowerShell，以 SYSTEM 执行：需确认",
+            ),
+            (
+                "confirm-scoop",
+                "scoop",
+                "scoop 安装脚本以 SYSTEM 执行：需确认",
+            ),
+            (
+                "confirm-pnputil",
+                "pnputil",
+                "驱动安装/删除改内核状态且不可逆：需确认",
+            ),
         ] {
             rules.push(Rule {
                 id: id.to_string(),
@@ -1841,7 +1926,10 @@ mod tests {
 
     #[test]
     fn stale_tightened_rules_empty_when_only_build_tools() {
-        let rules = vec![rule_with_id("allow-dev-git"), rule_with_id("allow-dev-rustc")];
+        let rules = vec![
+            rule_with_id("allow-dev-git"),
+            rule_with_id("allow-dev-rustc"),
+        ];
         assert!(
             stale_tightened_rules(&rules).is_empty(),
             "只有构建工具时不得报旧规则"
@@ -1856,10 +1944,7 @@ mod tests {
     }
 
     fn argv(p: &str, args: &[&str]) -> (String, Vec<String>) {
-        (
-            p.to_string(),
-            args.iter().map(|s| s.to_string()).collect(),
-        )
+        (p.to_string(), args.iter().map(|s| s.to_string()).collect())
     }
 
     fn eval_argv(p: &Policy, prog: &str, args: &[&str]) -> Verdict {
@@ -2188,7 +2273,11 @@ mod tests {
             ("schtasks", vec!["/create", "/tn", "x", "/tr", "y"]),
         ] {
             let v = eval_argv(&p, prog, &args);
-            assert_eq!(v.decision, Decision::Deny, "{prog} {args:?} 应被内置保护拒绝");
+            assert_eq!(
+                v.decision,
+                Decision::Deny,
+                "{prog} {args:?} 应被内置保护拒绝"
+            );
         }
     }
 
@@ -2197,7 +2286,11 @@ mod tests {
         let p = policy();
         let v = eval_argv(&p, "net", &["user", "backdoor", "P@ss", "/add"]);
         assert_eq!(v.decision, Decision::Deny);
-        let v = eval_argv(&p, "net", &["localgroup", "administrators", "backdoor", "/add"]);
+        let v = eval_argv(
+            &p,
+            "net",
+            &["localgroup", "administrators", "backdoor", "/add"],
+        );
         assert_eq!(v.decision, Decision::Deny);
     }
 
@@ -2213,7 +2306,10 @@ mod tests {
     fn builtin_protects_conduit_own_paths() {
         let p = policy();
         let protected = vec![PathBuf::from(r"C:\ProgramData\Conduit")];
-        let (_, args) = argv("icacls", &[r"C:\ProgramData\Conduit\token.txt", "/grant", "Everyone:F"]);
+        let (_, args) = argv(
+            "icacls",
+            &[r"C:\ProgramData\Conduit\token.txt", "/grant", "Everyone:F"],
+        );
         let act = Action::Argv {
             program: "icacls",
             args: &args,
@@ -2282,7 +2378,10 @@ mod tests {
             "net user hacker P@ss /add",
             "sc create Evil binPath= C:\\evil.exe",
         ] {
-            let act = Action::Shell { command: cmd, cwd: None };
+            let act = Action::Shell {
+                command: cmd,
+                cwd: None,
+            };
             let v = p.evaluate(&act, &[]);
             assert_eq!(
                 v.decision,
@@ -2298,7 +2397,10 @@ mod tests {
         let p = policy();
         // `net user` 查询不应因账户保护被误杀
         for cmd in ["net user", "dir C:\\", "echo hello", "format"] {
-            let act = Action::Shell { command: cmd, cwd: None };
+            let act = Action::Shell {
+                command: cmd,
+                cwd: None,
+            };
             let v = p.evaluate(&act, &[]);
             assert_ne!(v.decision, Decision::Deny, "`{cmd}` 不应被 Deny");
         }
@@ -2569,12 +2671,8 @@ mod tests {
 
         // 词法上 "Windows." 与 "Windows" 不同 —— 只有真实路径解析能发现
         let dotted = format!("{root}.\\System32\\__CONDUIT_u1.dll");
-        let hit = super::touched_protected(
-            "copy",
-            &["x".to_string(), dotted.clone()],
-            None,
-            &protected,
-        );
+        let hit =
+            super::touched_protected("copy", &["x".to_string(), dotted.clone()], None, &protected);
         assert!(hit.is_some(), "带尾点的路径必须命中受保护判定: {}", dotted);
 
         // 正常路径仍然命中（不能因为加固而漏判）
@@ -2607,13 +2705,19 @@ mod tests {
         let protected = vec![std::path::PathBuf::from(&long)];
         let via_short = format!(r"{short}\Conduit\policy.toml");
         assert!(
-            super::touched_protected("copy", &["x".to_string(), via_short.clone()], None, &protected)
-                .is_some(),
+            super::touched_protected(
+                "copy",
+                &["x".to_string(), via_short.clone()],
+                None,
+                &protected
+            )
+            .is_some(),
             "8.3 短名路径必须命中受保护判定: {via_short}"
         );
         // shell 通道同样要拦
         assert!(
-            super::touched_protected_str(&format!("copy x {via_short}"), None, &protected).is_some(),
+            super::touched_protected_str(&format!("copy x {via_short}"), None, &protected)
+                .is_some(),
             "shell 里的 8.3 短名路径必须命中"
         );
     }
@@ -2648,10 +2752,7 @@ mod tests {
             r"C:\project-evil\x",
             &[r"C:\project".into()]
         ));
-        assert!(path_under_any_ci(
-            r"C:\project\x",
-            &[r"C:\project".into()]
-        ));
+        assert!(path_under_any_ci(r"C:\project\x", &[r"C:\project".into()]));
         assert!(path_under_any_ci(r"C:\PROJECT\X", &[r"c:\project".into()]));
     }
 

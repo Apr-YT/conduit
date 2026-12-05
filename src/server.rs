@@ -69,15 +69,12 @@ fn record_sid_fail(sid: &str) -> (u32, bool) {
     // 惰性清理：表过大时清掉所有已过期条目（超时未再犯者不留痕）
     if map.len() > 256 {
         map.retain(|_, (start, _, until)| {
-            
             now.duration_since(*start) <= Duration::from_secs(60)
                 || until.map(|u| now < u).unwrap_or(false)
         });
     }
 
-    let entry = map
-        .entry(sid.to_string())
-        .or_insert_with(|| (now, 0, None));
+    let entry = map.entry(sid.to_string()).or_insert_with(|| (now, 0, None));
     // 窗口过期且未封禁 → 重置窗口
     if now.duration_since(entry.0) > Duration::from_secs(60) && entry.2.is_none() {
         entry.0 = now;
@@ -195,11 +192,10 @@ fn create_pipe_named(name: &str, first_instance: bool) -> io::Result<winapi_raw:
         )
     };
     if converted == 0 {
-        return Err(io::Error::other(
-            format!("SDDL 转换失败, last_err={}", unsafe {
-                winapi_raw::GetLastError()
-            }),
-        ));
+        return Err(io::Error::other(format!(
+            "SDDL 转换失败, last_err={}",
+            unsafe { winapi_raw::GetLastError() }
+        )));
     }
 
     let sa = winapi_raw::SECURITY_ATTRIBUTES {
@@ -261,9 +257,7 @@ fn accept_one(first_instance: bool) -> io::Result<File> {
         // ERROR_PIPE_CONNECTED：连接在 CreateNamedPipe 与 ConnectNamedPipe 之间已建立
         if err != winapi_raw::ERROR_PIPE_CONNECTED {
             unsafe { winapi_raw::CloseHandle(handle) };
-            return Err(io::Error::other(
-                "ConnectNamedPipe 失败",
-            ));
+            return Err(io::Error::other("ConnectNamedPipe 失败"));
         }
     }
     // 转移句柄所有权给 Rust File
@@ -528,7 +522,9 @@ fn handle_client(mut file: File) {
     if !ct_eq(&req.token, &token) {
         // 定向限流：按调用方 SID 记账（本服务是一连接一请求模型，无「连接内计数」概念；
         // 真正防定向暴力尝试的维度是**身份**，故按 SID 累计失败次数）。
-        let sid_key = caller_sid.clone().unwrap_or_else(|| format!("pid:{caller_pid}"));
+        let sid_key = caller_sid
+            .clone()
+            .unwrap_or_else(|| format!("pid:{caller_pid}"));
         let (sid_fails, sid_blocked) = record_sid_fail(&sid_key);
         // 全局熔断（无差别兜底）
         let locked = {
@@ -677,7 +673,9 @@ fn handle_client(mut file: File) {
                 &mut file,
                 &format!(
                     "策略拒绝（规则 {}）：{}\n如需放行，请管理员调整 {}\\policy.toml",
-                    verdict.rule_id, verdict.reason, data_dir.display()
+                    verdict.rule_id,
+                    verdict.reason,
+                    data_dir.display()
                 ),
                 "deny",
                 &verdict.rule_id,
@@ -1374,7 +1372,8 @@ pub fn run_pipe_server(stop_event: winapi_raw::HANDLE) -> Result<(), String> {
         }));
         return Err(msg);
     }
-    let tok = common::read_or_create_token().map_err(|e| format!("令牌初始化失败（拒绝启动）：{e}"))?;
+    let tok =
+        common::read_or_create_token().map_err(|e| format!("令牌初始化失败（拒绝启动）：{e}"))?;
     common::cache_token(tok);
 
     // 服务启动即写一条事件——确保 events.jsonl 按当前（含继承）DACL 被创建
@@ -1517,7 +1516,8 @@ mod tests {
         // 用随机名，绝不碰真实 `\\.\pipe\Conduit`（那上面挂着正在运行的服务）
         let name = format!(r"\\.\pipe\CONDUIT-first-{}", std::process::id());
 
-        let h1 = create_pipe_named(&name, true).expect("首个带 FIRST_PIPE_INSTANCE 的实例应创建成功");
+        let h1 =
+            create_pipe_named(&name, true).expect("首个带 FIRST_PIPE_INSTANCE 的实例应创建成功");
 
         // 名字已被自己占住，再带 FIRST_PIPE_INSTANCE 必须失败 —— 这正是服务启动时
         // 用来发现「有人抢注」的信号。
@@ -1622,7 +1622,10 @@ mod tests {
         let mut t = AuthThrottle::new();
         // 前 N-1 次不触发
         for i in 1..EXPECTED_THRESHOLD {
-            assert!(!t.record_fail(), "第 {i} 次失败不应触发熔断（阈值 {EXPECTED_THRESHOLD}）");
+            assert!(
+                !t.record_fail(),
+                "第 {i} 次失败不应触发熔断（阈值 {EXPECTED_THRESHOLD}）"
+            );
         }
         // 第 N 次触发
         assert!(t.record_fail(), "第 {EXPECTED_THRESHOLD} 次失败应触发熔断");
@@ -1736,7 +1739,12 @@ mod tests {
         let sid = uniq_sid("window");
         record_sid_fail(&sid);
         record_sid_fail(&sid);
-        assert!(SID_FAILS.lock().unwrap().as_ref().unwrap().contains_key(&sid));
+        assert!(SID_FAILS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains_key(&sid));
 
         // 手工把窗口起点推前（模拟超过 60s 窗口），且未封禁
         {
@@ -1858,18 +1866,16 @@ mod tests {
         std::fs::create_dir_all(dir.join(config::STATE_DIR)).expect("创建 state 失败");
         std::env::set_var("CONDUIT_DATA_DIR", &dir);
         // 用户配置也隔离，避免读到开发机上的真实 %LOCALAPPDATA%\Conduit\user.toml
-        let user_dir = std::env::temp_dir().join(format!("CONDUIT-e2e-user-{}", std::process::id()));
+        let user_dir =
+            std::env::temp_dir().join(format!("CONDUIT-e2e-user-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&user_dir);
         std::env::set_var("CONDUIT_USER_DIR", &user_dir);
 
         let token = "0123456789abcdef".repeat(4);
         std::fs::write(dir.join(config::SECRETS_DIR).join("token.txt"), &token)
             .expect("写测试令牌失败");
-        std::fs::write(
-            dir.join(config::STATE_DIR).join("enabled.flag"),
-            b"1",
-        )
-        .expect("写启用标志失败");
+        std::fs::write(dir.join(config::STATE_DIR).join("enabled.flag"), b"1")
+            .expect("写启用标志失败");
         write_test_policy(&dir, true);
         config::invalidate_cache();
         token
@@ -1915,8 +1921,7 @@ mod tests {
         });
 
         protocol::write_frame(&mut cli, req_json.as_bytes()).expect("写请求帧失败");
-        let resp_bytes =
-            protocol::read_frame_timeout(&mut cli, 10_000).expect("读响应帧应成功");
+        let resp_bytes = protocol::read_frame_timeout(&mut cli, 10_000).expect("读响应帧应成功");
         let resp: Response = serde_json::from_slice(&resp_bytes).expect("响应应为合法 JSON");
 
         srv_thread.join().expect("服务端线程 panic");

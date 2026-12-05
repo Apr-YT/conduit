@@ -517,7 +517,9 @@ fn parse_exec(args: &[String]) -> Result<i32, String> {
     }
 
     if rest.is_empty() {
-        return Err("用法: Conduit exec [--json] [--cwd D] [--timeout MS] -- <程序> [参数...]".into());
+        return Err(
+            "用法: Conduit exec [--json] [--cwd D] [--timeout MS] -- <程序> [参数...]".into(),
+        );
     }
 
     if as_user {
@@ -560,11 +562,7 @@ fn run_as_user_local(argv: &[String], cwd: Option<&str>, capture: bool) -> i32 {
     let paths = config::Paths::resolve();
     let effective = config::load_readonly(&paths);
     let protected = server::protected_paths();
-    let action = policy::Action::Argv {
-        program,
-        args,
-        cwd,
-    };
+    let action = policy::Action::Argv { program, args, cwd };
     let verdict = effective.policy.evaluate(&action, &protected);
     match verdict.decision {
         policy::Decision::Deny => {
@@ -781,7 +779,14 @@ fn explain_command(args: &[String]) -> Result<(), String> {
     }
 
     println!("{} {}", c(C_BOLD, "判定对象:", on), describe);
-    println!("{}", c(C_DIM, "────────────────────────────────────────────────────────", on));
+    println!(
+        "{}",
+        c(
+            C_DIM,
+            "────────────────────────────────────────────────────────",
+            on
+        )
+    );
     for (idx, s) in steps.iter().enumerate() {
         let mark = if s.decided {
             c(C_RED, "◀ 决定", on)
@@ -790,7 +795,14 @@ fn explain_command(args: &[String]) -> Result<(), String> {
         };
         println!("  {}. {:<16} {} {}", idx + 1, s.layer, mark, s.detail);
     }
-    println!("{}", c(C_DIM, "────────────────────────────────────────────────────────", on));
+    println!(
+        "{}",
+        c(
+            C_DIM,
+            "────────────────────────────────────────────────────────",
+            on
+        )
+    );
     let verdict_color = match verdict.decision {
         policy::Decision::Allow => C_GREEN,
         policy::Decision::Confirm => C_YELLOW,
@@ -1016,8 +1028,7 @@ fn show_policy() -> Result<(), String> {
         match &p.state {
             policy::LoadState::Loaded => c(C_GREEN, "正常", on),
             policy::LoadState::CreatedDefault => c(C_YELLOW, "已生成默认策略", on),
-            policy::LoadState::Degraded(e) =>
-                c(C_RED, &format!("降级（仅只读查询可用）：{e}"), on),
+            policy::LoadState::Degraded(e) => c(C_RED, &format!("降级（仅只读查询可用）：{e}"), on),
         }
     );
     println!("  模式    : {}", p.file.mode.as_str());
@@ -1027,7 +1038,11 @@ fn show_policy() -> Result<(), String> {
         if p.file.trusted_publishers.is_empty() {
             c(C_RED, "（空 → update 一律拒绝）", on)
         } else {
-            c(C_GREEN, &format!("{} 个", p.file.trusted_publishers.len()), on)
+            c(
+                C_GREEN,
+                &format!("{} 个", p.file.trusted_publishers.len()),
+                on,
+            )
         }
     );
     if p.file.approved_services.is_empty() {
@@ -1082,7 +1097,10 @@ fn show_signature(path: Option<&str>) -> Result<(), String> {
         .trusted_publishers;
     let r = signature::verify_file(p, &trusted);
     let on = color_enabled();
-    println!("{}", c(C_BOLD, &format!("签名信息: {}", r.path.display()), on));
+    println!(
+        "{}",
+        c(C_BOLD, &format!("签名信息: {}", r.path.display()), on)
+    );
     println!(
         "  Windows 信任链: {}",
         if r.chain_trusted {
@@ -1146,7 +1164,10 @@ fn do_trust_publisher(path: Option<&str>) -> Result<(), String> {
         return Err("无法提取签名者证书指纹".into());
     };
     let on = color_enabled();
-    println!("发布者: {}", r.signer_subject.as_deref().unwrap_or("<未知>"));
+    println!(
+        "发布者: {}",
+        r.signer_subject.as_deref().unwrap_or("<未知>")
+    );
     println!("证书 SHA-256: {thumb}");
     let t = config::add_trusted_publisher(&config::Paths::resolve(), &thumb)?;
     println!(
@@ -1645,7 +1666,11 @@ fn log_command(args: &[String]) -> Result<(), String> {
             "{}",
             c(
                 C_DIM,
-                &format!("… 已省略 {} 条更早事件，仅显示最近 {}", total - limit, limit),
+                &format!(
+                    "… 已省略 {} 条更早事件，仅显示最近 {}",
+                    total - limit,
+                    limit
+                ),
                 on
             )
         );
@@ -1855,7 +1880,11 @@ fn config_check() -> Result<(), String> {
             failed = true;
         }
         other => {
-            println!("  {} 授权策略    {}", c(C_GREEN, "[OK]  ", on), other.label());
+            println!(
+                "  {} 授权策略    {}",
+                c(C_GREEN, "[OK]  ", on),
+                other.label()
+            );
         }
     }
 
@@ -1869,7 +1898,11 @@ fn config_check() -> Result<(), String> {
         let ok = st.ok();
         println!(
             "  {} 规则 {:<28} {}",
-            if ok { c(C_GREEN, "[OK]  ", on) } else { c(C_RED, "[FAIL]", on) },
+            if ok {
+                c(C_GREEN, "[OK]  ", on)
+            } else {
+                c(C_RED, "[FAIL]", on)
+            },
             name,
             st.label()
         );
@@ -1890,7 +1923,11 @@ fn config_check() -> Result<(), String> {
             );
         }
         other => {
-            println!("  {} 用户偏好    {}", c(C_GREEN, "[OK]  ", on), other.label());
+            println!(
+                "  {} 用户偏好    {}",
+                c(C_GREEN, "[OK]  ", on),
+                other.label()
+            );
         }
     }
 
@@ -1904,7 +1941,10 @@ fn config_check() -> Result<(), String> {
     println!();
     println!("{}", c(C_BOLD, "生效结果：", on));
     println!("  模式        : {}", eff.policy.file.mode.as_str());
-    println!("  默认决策    : {}", eff.policy.file.default_decision.as_str());
+    println!(
+        "  默认决策    : {}",
+        eff.policy.file.default_decision.as_str()
+    );
     println!("  规则数      : {}", eff.policy.file.rules.len());
     println!(
         "  可信发布者  : {}",
@@ -1985,10 +2025,17 @@ fn config_show(json_mode: bool) -> Result<(), String> {
     println!("{}", c(C_BOLD, "Conduit 生效配置", on));
     println!("  策略文件  : {}", paths.policy().display());
     println!("  规则目录  : {}", paths.rules_dir().display());
-    println!("  用户配置  : {}（{}）", paths.user_file().display(), eff.layers.user.label());
+    println!(
+        "  用户配置  : {}（{}）",
+        paths.user_file().display(),
+        eff.layers.user.label()
+    );
     println!();
     println!("  模式        : {}", eff.policy.file.mode.as_str());
-    println!("  默认决策    : {}", eff.policy.file.default_decision.as_str());
+    println!(
+        "  默认决策    : {}",
+        eff.policy.file.default_decision.as_str()
+    );
     println!("  规则数      : {}", eff.policy.file.rules.len());
     println!("  确认有效期  : {}s", eff.policy.confirm_timeout_secs());
     println!(
@@ -2028,7 +2075,11 @@ fn config_show(json_mode: bool) -> Result<(), String> {
     progs.sort_unstable();
     println!(
         "  {}",
-        if progs.is_empty() { "（无）".to_string() } else { progs.join(", ") }
+        if progs.is_empty() {
+            "（无）".to_string()
+        } else {
+            progs.join(", ")
+        }
     );
 
     if let Some(u) = &eff.user {
@@ -2064,7 +2115,8 @@ fn config_show(json_mode: bool) -> Result<(), String> {
 fn config_set(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err(
-            "用法: Conduit config set <key>=<value>（例：config set default_decision=allow）".into(),
+            "用法: Conduit config set <key>=<value>（例：config set default_decision=allow）"
+                .into(),
         );
     }
     let (key, value) = if args.len() == 1 {
@@ -2109,11 +2161,7 @@ fn doctor() -> Result<(), String> {
     let mut warnings = 0usize;
     let mut failures = 0usize;
 
-    println!(
-        "{} {}",
-        c(C_BOLD, "Conduit", on),
-        env!("CARGO_PKG_VERSION")
-    );
+    println!("{} {}", c(C_BOLD, "Conduit", on), env!("CARGO_PKG_VERSION"));
     println!(
         "{}",
         c(C_DIM, "────────────────────────────────────────", on)
@@ -2155,11 +2203,7 @@ fn doctor() -> Result<(), String> {
                 data_dir.display()
             ),
             Err(e) => {
-                println!(
-                    "  {} 数据目录  {}",
-                    c(C_RED, "FAIL", on),
-                    e.0
-                );
+                println!("  {} 数据目录  {}", c(C_RED, "FAIL", on), e.0);
                 failures += 1;
             }
         }
@@ -2237,7 +2281,10 @@ fn doctor() -> Result<(), String> {
     if common::read_token().is_some() {
         println!("  {} 令牌      已就绪", c(C_GREEN, "OK  ", on));
     } else {
-        println!("  {} 令牌      缺失（需 Conduit install）", c(C_RED, "FAIL", on));
+        println!(
+            "  {} 令牌      缺失（需 Conduit install）",
+            c(C_RED, "FAIL", on)
+        );
         failures += 1;
     }
 
@@ -2293,7 +2340,9 @@ fn doctor() -> Result<(), String> {
             // `winget install` 落到 default 仍然 allow —— 看着收紧了，实际零效果。
             // 建议必须跟着默认判定走，否则运维照做只得到安全感的错觉。
             if matches!(eff.policy.file.default_decision, policy::Decision::Allow) {
-                println!("            ⚠ 只删不够：default_decision=allow，删完后这些程序会落到默认放行");
+                println!(
+                    "            ⚠ 只删不够：default_decision=allow，删完后这些程序会落到默认放行"
+                );
                 println!("              同时补 confirm 规则（如 confirm-dev-winget），或收紧 default_decision");
             }
             warnings += 1;
@@ -2303,11 +2352,7 @@ fn doctor() -> Result<(), String> {
     // 自愈快照
     let snap = paths.state().join("policy.last-good.toml");
     if snap.is_file() {
-        println!(
-            "  {} 快照      {}",
-            c(C_GREEN, "OK  ", on),
-            snap.display()
-        );
+        println!("  {} 快照      {}", c(C_GREEN, "OK  ", on), snap.display());
     } else {
         println!(
             "  {} 快照      尚未生成（下次成功加载后写入，用于策略解析失败时自愈）",
@@ -2321,33 +2366,39 @@ fn doctor() -> Result<(), String> {
     match std::fs::metadata(&events) {
         Ok(m) => {
             let mb = m.len() as f64 / 1024.0 / 1024.0;
-            let line = format!("  {} 审计      {}（{:.1} MB）", c(C_GREEN, "OK  ", on), events.display(), mb);
+            let line = format!(
+                "  {} 审计      {}（{:.1} MB）",
+                c(C_GREEN, "OK  ", on),
+                events.display(),
+                mb
+            );
             println!("{line}");
             if mb > 50.0 {
-                println!(
-                    "             {}审计流偏大，考虑归档",
-                    c(C_YELLOW, "! ", on)
-                );
+                println!("             {}审计流偏大，考虑归档", c(C_YELLOW, "! ", on));
                 warnings += 1;
             }
         }
         Err(_) => {
-            println!("  {} 审计      尚未写入（还没有执行记录）", c(C_DIM, "--  ", on));
+            println!(
+                "  {} 审计      尚未写入（还没有执行记录）",
+                c(C_DIM, "--  ", on)
+            );
         }
     }
 
     // 未清理的策略坏文件
-    let broken: Vec<_> = std::fs::read_dir(paths.policy().parent().unwrap_or(std::path::Path::new(".")))
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with("policy.toml.broken-")
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let broken: Vec<_> =
+        std::fs::read_dir(paths.policy().parent().unwrap_or(std::path::Path::new(".")))
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("policy.toml.broken-")
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
     if !broken.is_empty() {
         println!(
             "  {} 坏文件    {} 份 policy.toml.broken-*（曾自愈）",
@@ -2494,8 +2545,8 @@ fn print_help(on: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_since;
     use super::looks_like_command_line;
+    use super::parse_since;
 
     #[test]
     fn command_line_smell_only_flags_real_command_lines() {
@@ -2507,7 +2558,9 @@ mod tests {
         assert!(!looks_like_command_line(r"\\server\share\tool.exe"));
         assert!(!looks_like_command_line(r".\tools\my tool.exe"));
         assert!(!looks_like_command_line("winget"));
-        assert!(!looks_like_command_line(r#""C:\Program Files\App\app.exe""#));
+        assert!(!looks_like_command_line(
+            r#""C:\Program Files\App\app.exe""#
+        ));
     }
 
     #[test]

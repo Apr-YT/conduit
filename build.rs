@@ -48,7 +48,10 @@ fn main() {
     if rc_path.exists() {
         embed_rc(rc_path, &out_dir, &target_env, "icon");
     } else {
-        eprintln!("cargo:warning=未找到 {}，跳过图标嵌入（不影响功能）", rc_path.display());
+        eprintln!(
+            "cargo:warning=未找到 {}，跳过图标嵌入（不影响功能）",
+            rc_path.display()
+        );
     }
 }
 
@@ -57,7 +60,8 @@ fn main() {
 /// `FILEVERSION` 是四个 0..=65535 的数值，故预发布后缀（`-beta.1`）只取数字主段；
 /// 字符串块里保留完整版本，方便 `属性 → 详细信息` 里对得上。
 fn write_version_rc(out_dir: &str) -> Result<PathBuf, String> {
-    let full = std::env::var("CARGO_PKG_VERSION").map_err(|e| format!("读 CARGO_PKG_VERSION 失败: {e}"))?;
+    let full = std::env::var("CARGO_PKG_VERSION")
+        .map_err(|e| format!("读 CARGO_PKG_VERSION 失败: {e}"))?;
     let (major, minor, patch) = parse_triple(&full)?;
 
     let body = format!(
@@ -106,9 +110,9 @@ fn parse_triple(v: &str) -> Result<(u16, u16, u16), String> {
     let mut next = || -> Result<u16, String> {
         match it.next() {
             None => Err(format!("版本号 `{v}` 不足三段（FILEVERSION 需要 X.Y.Z）")),
-            Some(s) => s
-                .parse::<u16>()
-                .map_err(|_| format!("版本号 `{v}` 含非数字段 `{s}`（FILEVERSION 只接受 0..=65535）")),
+            Some(s) => s.parse::<u16>().map_err(|_| {
+                format!("版本号 `{v}` 含非数字段 `{s}`（FILEVERSION 只接受 0..=65535）")
+            }),
         }
     };
     Ok((next()?, next()?, next()?))
@@ -135,7 +139,10 @@ fn embed_rc(rc: &Path, out_dir: &str, target_env: &str, tag: &str) {
             .status();
         match status {
             Ok(s) if s.success() => println!("cargo:rustc-link-arg={}", out_file.display()),
-            Ok(s) => eprintln!("cargo:warning=rc.exe 编译 {} 失败(status={s:?})，跳过", rc.display()),
+            Ok(s) => eprintln!(
+                "cargo:warning=rc.exe 编译 {} 失败(status={s:?})，跳过",
+                rc.display()
+            ),
             Err(e) => eprintln!("cargo:warning=未找到 rc.exe({e})，跳过 {}", rc.display()),
         }
     } else {
@@ -159,8 +166,14 @@ fn embed_rc(rc: &Path, out_dir: &str, target_env: &str, tag: &str) {
             .status();
         match status {
             Ok(s) if s.success() => println!("cargo:rustc-link-arg={}", res_obj.display()),
-            Ok(s) => eprintln!("cargo:warning=windres 编译 {} 失败(status={s:?})，跳过", rc.display()),
-            Err(e) => eprintln!("cargo:warning=调用 windres 失败({e})，跳过 {}", rc.display()),
+            Ok(s) => eprintln!(
+                "cargo:warning=windres 编译 {} 失败(status={s:?})，跳过",
+                rc.display()
+            ),
+            Err(e) => eprintln!(
+                "cargo:warning=调用 windres 失败({e})，跳过 {}",
+                rc.display()
+            ),
         }
     }
 }

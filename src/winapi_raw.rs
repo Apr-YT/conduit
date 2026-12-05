@@ -353,11 +353,7 @@ extern "system" {
     /// 通用签名验证入口。返回 0 表示「签名有效且信任链通过」；
     /// 非 0 为 HRESULT（如 0x800B0100 = TRUST_E_NOSIGNATURE）。
     /// pWVTData 指向 WINTRUST_DATA（布局定义在 signature.rs，与原生一致）。
-    pub fn WinVerifyTrust(
-        hwnd: HANDLE,
-        pgActionID: *mut c_void,
-        pWVTData: *mut c_void,
-    ) -> i32;
+    pub fn WinVerifyTrust(hwnd: HANDLE, pgActionID: *mut c_void, pWVTData: *mut c_void) -> i32;
 }
 
 #[link(name = "crypt32")]

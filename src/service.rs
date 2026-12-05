@@ -40,7 +40,9 @@ fn deploy_dir() -> std::path::PathBuf {
 /// 安装通常在 `Downloads` / `target\release\` 下执行，回退意味着服务以 SYSTEM
 /// 从用户可写目录加载二进制 —— 该用户此后替换文件即可提权到 SYSTEM，且完全
 /// 绕过令牌与签名门控。宁可安装失败。
-fn deploy_global(src_exe: &std::path::Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+fn deploy_global(
+    src_exe: &std::path::Path,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let dir = deploy_dir();
     let deploy_dir = dir.as_path();
     let deploy_exe = deploy_dir.join("Conduit.exe");
@@ -171,14 +173,19 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
             format!("持久化安装用户 SID 失败，拒绝安装（否则令牌将对所有交互用户可读）：{e}")
         })?,
         None => {
-            return Err("无法解析当前用户 SID，拒绝安装（管道 ACL 会退化为对 INTERACTIVE 开放）"
-                .to_string()
-                .into())
+            return Err(
+                "无法解析当前用户 SID，拒绝安装（管道 ACL 会退化为对 INTERACTIVE 开放）"
+                    .to_string()
+                    .into(),
+            )
         }
     }
     common::set_enabled(true)?;
 
-    println!("[ok] 服务已注册: {} (LocalSystem, 自启)", common::SERVICE_NAME);
+    println!(
+        "[ok] 服务已注册: {} (LocalSystem, 自启)",
+        common::SERVICE_NAME
+    );
     println!("启动命令: Conduit start");
     Ok(())
 }
@@ -299,7 +306,12 @@ pub fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
     // ── 4. 明确告知保留了什么（避免用户以为配置被删）──
     let paths = config::Paths::resolve();
     let mut kept: Vec<std::path::PathBuf> = Vec::new();
-    for p in [paths.policy(), paths.rules_dir(), paths.logs(), paths.user_file()] {
+    for p in [
+        paths.policy(),
+        paths.rules_dir(),
+        paths.logs(),
+        paths.user_file(),
+    ] {
         if p.exists() {
             kept.push(p);
         }
@@ -335,9 +347,7 @@ fn remove_file_retry(p: &std::path::Path, attempts: u32) -> std::io::Result<()> 
             }
         }
     }
-    Err(last.unwrap_or_else(|| {
-        std::io::Error::other("删除失败且无错误信息")
-    }))
+    Err(last.unwrap_or_else(|| std::io::Error::other("删除失败且无错误信息")))
 }
 
 pub fn start_svc() -> Result<(), Box<dyn std::error::Error>> {
@@ -628,7 +638,8 @@ fn image_path_of(raw: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(trimmed)
 }
 
-pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {    use crate::policy;
+pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::policy;
     use crate::signature;
 
     // ── 0. 输入基本校验 ──
@@ -660,8 +671,7 @@ pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::
     // 这些目录的写权限因此等价于更新权限 —— 只应指向开发者自己控制的构建输出目录。
     let mut verified_sha: Option<String> = None;
     let mut verified_signer: Option<String> = None;
-    let local_build =
-        policy::path_under_any_ci(&new_exe.to_string_lossy(), &pol.file.build_dirs);
+    let local_build = policy::path_under_any_ci(&new_exe.to_string_lossy(), &pol.file.build_dirs);
     if local_build {
         println!("[ok] 本地构建白名单命中：{}", new_exe.display());
         common::log_event(serde_json::json!({
@@ -671,13 +681,11 @@ pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::
         }));
     } else {
         if pol.file.trusted_publishers.is_empty() {
-            return Err(
-                "未配置可信发布者，拒绝更新。\n\
+            return Err("未配置可信发布者，拒绝更新。\n\
                  建立信任根（需管理员，对已发布版本执行一次）：\n\
                   Conduit trust-publisher <已签名的新版本 Conduit.exe>\n\
                  注意：只接受 Authenticode **嵌入签名**；catalog 签名（System32 常见）不被接受。"
-                    .into(),
-            );
+                .into());
         }
         let report = signature::verify_file(new_exe, &pol.file.trusted_publishers);
         if !report.is_acceptable() {
@@ -706,10 +714,9 @@ pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::
         // 即使 verify_file 内部的比对逻辑被改坏，这里也能拦住）
         if let Some(thumb) = &report.signer_thumbprint {
             if !pol.publisher_trusted(thumb) {
-                return Err(format!(
-                    "发布者证书 {thumb} 不在 trusted_publishers 中，拒绝更新"
-                )
-                .into());
+                return Err(
+                    format!("发布者证书 {thumb} 不在 trusted_publishers 中，拒绝更新").into(),
+                );
             }
         } else {
             return Err("无法提取签名者证书指纹，拒绝更新".into());
@@ -872,7 +879,6 @@ pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-
 pub fn stop_svc() -> Result<(), Box<dyn std::error::Error>> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(
@@ -901,7 +907,8 @@ pub fn query_status() -> Result<ServiceState, Box<dyn std::error::Error>> {
 /// —— `install` 已给安装用户授了 QUERY_STATUS。走 SCM 这条路才可能对非提权客户端
 /// 生效，否则「防抢注」会把正常客户端一起挡死。
 pub fn running_process_id() -> Option<u32> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let manager =
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
     let service = manager
         .open_service(common::SERVICE_NAME, ServiceAccess::QUERY_STATUS)
         .ok()?;
@@ -965,8 +972,7 @@ fn service_run() -> Result<(), Box<dyn std::error::Error>> {
 
     // 确保令牌与数据目录 ACL：不可用时**拒绝启动**（fail closed）。
     // 用 `.ok()` 吞掉错误，等于「权限异常也照常提供 SYSTEM 中继」。
-    common::ensure_token()
-        .map_err(|e| format!("令牌/ACL 初始化失败，拒绝启动：{e}"))?;
+    common::ensure_token().map_err(|e| format!("令牌/ACL 初始化失败，拒绝启动：{e}"))?;
     /* 启用状态是运维的持久决定（`Conduit disable` 就是删掉 enabled.flag）。
      * 服务启动只能「维持现状 + 补 ACL」，**不能**重建 flag —— 否则停一下再启动就把
      * disable 静默撤销了，kill switch 形同虚设（旧实现正是无条件 set_enabled(true)）。 */
@@ -1015,9 +1021,13 @@ mod tests {
     #[test]
     fn pe_machine_rejects_non_pe() {
         let p = std::env::temp_dir().join(format!("CONDUIT-nonpe-{}", std::process::id()));
-        std::fs::write(&p, b"#!/bin/sh
+        std::fs::write(
+            &p,
+            b"#!/bin/sh
 echo not a pe
-").unwrap();
+",
+        )
+        .unwrap();
         assert_eq!(pe_machine(&p), None);
         assert!(!is_valid_pe(&p));
         let _ = std::fs::remove_file(&p);
@@ -1046,7 +1056,10 @@ echo not a pe
         let mut it = core.split('.');
         let a: u16 = it.next().and_then(|s| s.parse().ok()).expect("包版本主段");
         let b: u16 = it.next().and_then(|s| s.parse().ok()).expect("包版本次段");
-        let c: u16 = it.next().and_then(|s| s.parse().ok()).expect("包版本修订段");
+        let c: u16 = it
+            .next()
+            .and_then(|s| s.parse().ok())
+            .expect("包版本修订段");
 
         assert_eq!(
             (got.0, got.1, got.2),

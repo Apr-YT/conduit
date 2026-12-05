@@ -49,7 +49,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use crate::policy::{LoadState, Mode, Policy, PolicyFile, Rule, LEGACY_POLICY_FILE, POLICY_VERSION};
+use crate::policy::{
+    LoadState, Mode, Policy, PolicyFile, Rule, LEGACY_POLICY_FILE, POLICY_VERSION,
+};
 
 // ============================================================
 // 路径布局
@@ -173,7 +175,10 @@ pub fn user_dir() -> PathBuf {
     }
     // 兜底：%USERPROFILE%\AppData\Local
     if let Ok(home) = std::env::var("USERPROFILE") {
-        return Path::new(&home).join("AppData").join("Local").join("Conduit");
+        return Path::new(&home)
+            .join("AppData")
+            .join("Local")
+            .join("Conduit");
     }
     PathBuf::from("C:\\ProgramData\\Conduit\\user-fallback")
 }
@@ -366,7 +371,9 @@ pub fn load(paths: &Paths) -> Effective {
                     Err(e) => {
                         // 写不出默认策略：内存里仍用默认（服务可启动），但明确记录
                         layers.admin = LayerState::Error(format!("写入默认策略失败: {e}"));
-                        notes.push("无法写入默认策略文件，本次使用内存默认值（重启后可能不同）".into());
+                        notes.push(
+                            "无法写入默认策略文件，本次使用内存默认值（重启后可能不同）".into(),
+                        );
                         state = LoadState::CreatedDefault;
                     }
                 }
@@ -433,7 +440,9 @@ pub fn load(paths: &Paths) -> Effective {
         Err(e) => {
             // 用户配置错误 → 忽略用户层（只会更严，不会放宽），但必须可见
             layers.user = LayerState::Error(e.clone());
-            notes.push(format!("用户配置已忽略（解析失败，保持更严的管理员策略）：{e}"));
+            notes.push(format!(
+                "用户配置已忽略（解析失败，保持更严的管理员策略）：{e}"
+            ));
             Effective {
                 policy: Policy { file, state },
                 layers,
@@ -595,9 +604,7 @@ pub fn load_readonly(paths: &Paths) -> Effective {
                     Some(f) => {
                         file = f;
                         state = LoadState::Loaded;
-                        notes.push(
-                            "策略解析失败，当前展示的是上一版可用策略快照（未写回）".into(),
-                        );
+                        notes.push("策略解析失败，当前展示的是上一版可用策略快照（未写回）".into());
                     }
                     None => {
                         file = PolicyFile::locked_down();
@@ -718,8 +725,8 @@ fn load_admin(
 
 /// 解析 TOML 策略文件并校验
 fn parse_policy_file(path: &Path) -> Result<PolicyFile, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
     let mut f: PolicyFile = toml::from_str(&raw)
         .map_err(|e| format!("解析 {} 失败（TOML/字段校验）: {e}", path.display()))?;
 
@@ -740,11 +747,7 @@ fn parse_policy_file(path: &Path) -> Result<PolicyFile, String> {
 }
 
 /// 合并 `rules.d/*.toml`（按文件名字典序，确定性）
-fn merge_rules(
-    paths: &Paths,
-    file: &mut PolicyFile,
-    layers: &mut Layers,
-) -> Result<(), String> {
+fn merge_rules(paths: &Paths, file: &mut PolicyFile, layers: &mut Layers) -> Result<(), String> {
     let dir = paths.rules_dir();
     if !dir.is_dir() {
         return Ok(());
@@ -766,12 +769,13 @@ fn merge_rules(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| format!("读取规则文件 {name} 失败: {e}"))?;
+        let raw =
+            std::fs::read_to_string(&path).map_err(|e| format!("读取规则文件 {name} 失败: {e}"))?;
         // ⚠ 任一规则文件解析失败 → 整体失败。
         // 不能「跳过这个文件继续」：被跳过的可能是 deny 规则，等于把禁止项放开。
-        let parsed: RulesFile = toml::from_str(&raw)
-            .map_err(|e| format!("解析规则文件 {name} 失败（跳过会导致规则丢失，故整体拒绝）: {e}"))?;
+        let parsed: RulesFile = toml::from_str(&raw).map_err(|e| {
+            format!("解析规则文件 {name} 失败（跳过会导致规则丢失，故整体拒绝）: {e}")
+        })?;
 
         for r in parsed.rule {
             if r.id.trim().is_empty() {
@@ -789,7 +793,8 @@ fn merge_rules(
     }
 
     // 合并后重新校验（跨文件规则也可能违反「allow 规则过于宽泛」等约束）
-    file.validate().map_err(|e| format!("合并规则后校验失败: {e}"))?;
+    file.validate()
+        .map_err(|e| format!("合并规则后校验失败: {e}"))?;
     Ok(())
 }
 
@@ -799,15 +804,12 @@ fn load_user(paths: &Paths) -> Result<Option<UserConfig>, String> {
     if !p.exists() {
         return Ok(None);
     }
-    let raw = std::fs::read_to_string(&p)
-        .map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
+    let raw = std::fs::read_to_string(&p).map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
     let u: UserConfig = toml::from_str(&raw)
         .map_err(|e| format!("解析 {} 失败（含未授权字段也会在此报错）: {e}", p.display()))?;
     if let Some(v) = u.version {
         if v > POLICY_VERSION {
-            return Err(format!(
-                "用户配置版本 {v} 高于支持的 {POLICY_VERSION}"
-            ));
+            return Err(format!("用户配置版本 {v} 高于支持的 {POLICY_VERSION}"));
         }
     }
     Ok(Some(u))
@@ -921,7 +923,11 @@ pub fn add_trusted_publisher(paths: &Paths, thumbprint: &str) -> Result<String, 
         return Err("策略文件缺失（曾初始化）。请先恢复策略再添加信任根".into());
     };
 
-    if file.trusted_publishers.iter().any(|p| p.eq_ignore_ascii_case(&t)) {
+    if file
+        .trusted_publishers
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&t))
+    {
         return Ok(t);
     }
     file.trusted_publishers.push(t.clone());
@@ -1001,8 +1007,7 @@ fn ensure_marker(path: &Path) -> Result<(), String> {
 pub fn migrate_layout(paths: &Paths) -> Result<Vec<String>, String> {
     let mut done = vec![];
 
-    std::fs::create_dir_all(paths.secrets())
-        .map_err(|e| format!("创建 secrets 目录失败: {e}"))?;
+    std::fs::create_dir_all(paths.secrets()).map_err(|e| format!("创建 secrets 目录失败: {e}"))?;
     std::fs::create_dir_all(paths.logs()).map_err(|e| format!("创建 logs 目录失败: {e}"))?;
     std::fs::create_dir_all(paths.state()).map_err(|e| format!("创建 state 目录失败: {e}"))?;
 
@@ -1075,26 +1080,28 @@ fn move_file(src: &Path, dst: &Path, what: &str, done: &mut Vec<String>) -> Resu
         return Ok(());
     }
     if dst.exists() {
-        done.push(format!("{what}：目标已存在，跳过（源文件保留在 {}）", src.display()));
+        done.push(format!(
+            "{what}：目标已存在，跳过（源文件保留在 {}）",
+            src.display()
+        ));
         return Ok(());
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建 {} 失败: {e}", parent.display()))?;
     }
-    std::fs::rename(src, dst).or_else(|_| {
-        // 跨卷 rename 会失败：退化为 copy + 校验 + 删除
-        std::fs::copy(src, dst)?;
-        let a = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-        let b = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
-        if a != b || a == 0 {
-            return Err(std::io::Error::other(
-                "复制后长度不一致",
-            ));
-        }
-        std::fs::remove_file(src)
-    })
-    .map_err(|e| format!("迁移{what} {} → {} 失败: {e}", src.display(), dst.display()))?;
+    std::fs::rename(src, dst)
+        .or_else(|_| {
+            // 跨卷 rename 会失败：退化为 copy + 校验 + 删除
+            std::fs::copy(src, dst)?;
+            let a = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+            let b = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+            if a != b || a == 0 {
+                return Err(std::io::Error::other("复制后长度不一致"));
+            }
+            std::fs::remove_file(src)
+        })
+        .map_err(|e| format!("迁移{what} {} → {} 失败: {e}", src.display(), dst.display()))?;
     done.push(format!("{what} → {}", dst.display()));
     Ok(())
 }
@@ -1114,9 +1121,8 @@ fn move_dir(src: &Path, dst: &Path, what: &str, done: &mut Vec<String>) -> Resul
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建 {} 失败: {e}", parent.display()))?;
     }
-    std::fs::rename(src, dst).map_err(|e| {
-        format!("迁移{what} {} → {} 失败: {e}", src.display(), dst.display())
-    })?;
+    std::fs::rename(src, dst)
+        .map_err(|e| format!("迁移{what} {} → {} 失败: {e}", src.display(), dst.display()))?;
     done.push(format!("{what} → {}", dst.display()));
     Ok(())
 }
@@ -1258,9 +1264,7 @@ mod tests {
     fn system_profile_user_layer_produces_note() {
         let p = Paths {
             machine: PathBuf::from(r"C:\ProgramData\Conduit"),
-            user: PathBuf::from(
-                r"C:\Windows\System32\config\systemprofile\AppData\Local\Conduit",
-            ),
+            user: PathBuf::from(r"C:\Windows\System32\config\systemprofile\AppData\Local\Conduit"),
         };
         let n = user_layer_note(&p).expect("SYSTEM 内置账户目录必须给出说明");
         assert!(n.contains("SYSTEM"), "{n}");
@@ -1385,7 +1389,13 @@ mod tests {
 
         let eff = load(&paths);
         assert_eq!(eff.policy.file.rules.len(), before + 2);
-        let ids: Vec<&str> = eff.policy.file.rules.iter().map(|r| r.id.as_str()).collect();
+        let ids: Vec<&str> = eff
+            .policy
+            .file
+            .rules
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
         let pos_first = ids.iter().position(|x| *x == "aa-first").unwrap();
         let pos_second = ids.iter().position(|x| *x == "zz-second").unwrap();
         assert!(pos_first < pos_second, "规则应按文件名字典序合并");
@@ -1463,14 +1473,22 @@ mod tests {
         f.confirm_timeout_secs = 120;
         write_policy(&paths, &f).unwrap();
 
-        std::fs::write(paths.user_file(), "version = 2\nconfirm_timeout_secs = 600\n").unwrap();
+        std::fs::write(
+            paths.user_file(),
+            "version = 2\nconfirm_timeout_secs = 600\n",
+        )
+        .unwrap();
         assert_eq!(
             load(&paths).policy.confirm_timeout_secs(),
             120,
             "更长（更宽松）的用户值必须被忽略"
         );
 
-        std::fs::write(paths.user_file(), "version = 2\nconfirm_timeout_secs = 45\n").unwrap();
+        std::fs::write(
+            paths.user_file(),
+            "version = 2\nconfirm_timeout_secs = 45\n",
+        )
+        .unwrap();
         assert_eq!(
             load(&paths).policy.confirm_timeout_secs(),
             45,
@@ -1515,7 +1533,10 @@ mod tests {
 
         let eff = load(&paths);
         assert_eq!(eff.policy.file.mode, Mode::Strict, "坏用户配置不得放宽");
-        assert_eq!(eff.policy.file.approved_services, vec!["Spooler".to_string()]);
+        assert_eq!(
+            eff.policy.file.approved_services,
+            vec!["Spooler".to_string()]
+        );
     }
 
     #[test]
@@ -1579,16 +1600,27 @@ mod tests {
         std::fs::write(paths.legacy_policy(), legacy.to_string()).unwrap();
 
         let eff = load(&paths);
-        assert!(!eff.policy.is_degraded(), "迁移应成功: {:?}", eff.layers.admin);
+        assert!(
+            !eff.policy.is_degraded(),
+            "迁移应成功: {:?}",
+            eff.layers.admin
+        );
         assert_eq!(eff.policy.file.mode, Mode::Strict);
-        assert_eq!(eff.policy.file.approved_services, vec!["Spooler".to_string()]);
+        assert_eq!(
+            eff.policy.file.approved_services,
+            vec!["Spooler".to_string()]
+        );
         assert!(paths.policy().exists(), "应生成 policy.toml");
         assert!(
             !paths.legacy_policy().exists(),
             "迁移成功后旧 JSON 应被移除（已备份）"
         );
         assert!(
-            paths.state().join("legacy").join(LEGACY_POLICY_FILE).exists(),
+            paths
+                .state()
+                .join("legacy")
+                .join(LEGACY_POLICY_FILE)
+                .exists(),
             "迁移前必须备份原文件"
         );
         assert!(paths.policy_marker().exists());

@@ -298,9 +298,7 @@ pub fn prune_pending(dir: &Path, max_age: std::time::Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(&pd) else {
         return 0;
     };
-    let cutoff = SystemTime::now()
-        .checked_sub(max_age)
-        .unwrap_or(UNIX_EPOCH);
+    let cutoff = SystemTime::now().checked_sub(max_age).unwrap_or(UNIX_EPOCH);
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -345,7 +343,8 @@ pub fn list(dir: &Path) -> Vec<PendingRequest> {
             let id = name.strip_suffix(".req.json")?;
             // 已批准（等执行）与已拒绝的都不是「待确认」。列出来会让人以为还能
             // 批一次 —— 2026-12-06 实测：deny 过的请求仍然显示「操作: approve」。
-            if pd.join(format!("{id}.approved")).exists() || pd.join(format!("{id}.denied")).exists()
+            if pd.join(format!("{id}.approved")).exists()
+                || pd.join(format!("{id}.denied")).exists()
             {
                 return None;
             }
@@ -395,8 +394,11 @@ pub fn approve(dir: &Path, id: &str, by: &str) -> Result<PendingRequest, String>
         "by": by,
         "at": now_unix(),
     });
-    std::fs::write(&path, serde_json::to_vec(&payload).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("写入批准失败（需要管理员权限）: {e}"))?;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&payload).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("写入批准失败（需要管理员权限）: {e}"))?;
 
     crate::common::log_event(serde_json::json!({
         "ts": crate::common::now_str(),
@@ -490,7 +492,10 @@ mod tests {
     }
 
     fn shell(cmd: &str) -> Action<'_> {
-        Action::Shell { command: cmd, cwd: None }
+        Action::Shell {
+            command: cmd,
+            cwd: None,
+        }
     }
 
     #[test]
@@ -557,7 +562,10 @@ mod tests {
         std::fs::write(&a, "x").unwrap();
         assert!(std::fs::rename(&a, d.join("b.txt")).is_ok(), "第一次应成功");
         let second = std::fs::rename(&a, d.join("c.txt"));
-        assert!(second.is_err(), "源已不存在，第二次 rename 必须失败: {second:?}");
+        assert!(
+            second.is_err(),
+            "源已不存在，第二次 rename 必须失败: {second:?}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -592,7 +600,10 @@ mod tests {
                     }
                 }
             });
-            assert_eq!(hits, 1, "第 {round} 轮：8 个并发消费只能有 1 个成功（实际 {hits}）");
+            assert_eq!(
+                hits, 1,
+                "第 {round} 轮：8 个并发消费只能有 1 个成功（实际 {hits}）"
+            );
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -602,8 +613,16 @@ mod tests {
         let d = tmp("forge");
         let a = act("Spooler");
         let req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
-        std::fs::write(pending_dir(&d).join(format!("{}.approved", req.id)), "deadbeef").unwrap();
-        assert_eq!(take_approval(&d, &a), None, "内容与哈希不符的批准必须被忽略");
+        std::fs::write(
+            pending_dir(&d).join(format!("{}.approved", req.id)),
+            "deadbeef",
+        )
+        .unwrap();
+        assert_eq!(
+            take_approval(&d, &a),
+            None,
+            "内容与哈希不符的批准必须被忽略"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -622,7 +641,11 @@ mod tests {
             pd.join(format!("{}.approved", _rb.id)),
         )
         .unwrap();
-        assert_eq!(take_approval(&d, &b), None, "复制的批准文件不能解锁别的参数");
+        assert_eq!(
+            take_approval(&d, &b),
+            None,
+            "复制的批准文件不能解锁别的参数"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -645,7 +668,9 @@ mod tests {
         req.expires_at_unix = now_unix() - 1;
         let p = pending_dir(&d).join(format!("{}.req.json", req.id));
         std::fs::write(&p, serde_json::to_vec(&req).unwrap()).unwrap();
-        assert!(approve(&d, &req.id, "TEST\\admin").unwrap_err().contains("过期"));
+        assert!(approve(&d, &req.id, "TEST\\admin")
+            .unwrap_err()
+            .contains("过期"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -713,11 +738,7 @@ mod tests {
             !pd.join(format!("{}.approved", req.id)).exists(),
             "后补的拒绝必须撤销批准文件，否则重放照样执行"
         );
-        assert_eq!(
-            take_approval(&d, &a),
-            None,
-            "批准被撤销后重放不得执行"
-        );
+        assert_eq!(take_approval(&d, &a), None, "批准被撤销后重放不得执行");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -743,13 +764,28 @@ mod tests {
         let d = tmp("list-filter");
         let approved = create(&d, "u", 1, &act("Spooler"), Some("Spooler"), 60, None).unwrap();
         approve(&d, &approved.id, "TEST\\admin").unwrap();
-        let denied = create(&d, "u", 2, &act("Print Spooler"), Some("Print Spooler"), 60, None)
-            .unwrap();
+        let denied = create(
+            &d,
+            "u",
+            2,
+            &act("Print Spooler"),
+            Some("Print Spooler"),
+            60,
+            None,
+        )
+        .unwrap();
         deny(&d, &denied.id, "TEST\\admin").unwrap();
         let fresh = create(&d, "u", 3, &act("Fax"), Some("Fax"), 60, None).unwrap();
-        let mut expired =
-            create(&d, "u", 4, &act("Spooler Service"), Some("Spooler Service"), 60, None)
-                .unwrap();
+        let mut expired = create(
+            &d,
+            "u",
+            4,
+            &act("Spooler Service"),
+            Some("Spooler Service"),
+            60,
+            None,
+        )
+        .unwrap();
         expired.expires_at_unix = now_unix() - 1;
         std::fs::write(
             pending_dir(&d).join(format!("{}.req.json", expired.id)),
@@ -758,7 +794,12 @@ mod tests {
         .unwrap();
 
         let l = list(&d);
-        assert_eq!(l.len(), 1, "只应列出真正待确认的一条，实得 {:?}", l.iter().map(|r| &r.id).collect::<Vec<_>>());
+        assert_eq!(
+            l.len(),
+            1,
+            "只应列出真正待确认的一条，实得 {:?}",
+            l.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
         assert_eq!(l[0].id, fresh.id);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -783,12 +824,26 @@ mod tests {
         let orphan = pending_dir(&d).join("deadbeef.approved");
         std::fs::write(&orphan, "deadbeef").unwrap();
         // 新鲜请求，必须留着
-        let fresh = create(&d, "u", 2, &act("Print Spooler"), Some("Print Spooler"), 60, None)
-            .unwrap();
+        let fresh = create(
+            &d,
+            "u",
+            2,
+            &act("Print Spooler"),
+            Some("Print Spooler"),
+            60,
+            None,
+        )
+        .unwrap();
 
         let pd = pending_dir(&d);
-        backdate(&pd.join(format!("{}.req.json", old.id)), PENDING_MAX_AGE_SECS + 60);
-        backdate(&pd.join(format!("{}.approved", old.id)), PENDING_MAX_AGE_SECS + 60);
+        backdate(
+            &pd.join(format!("{}.req.json", old.id)),
+            PENDING_MAX_AGE_SECS + 60,
+        );
+        backdate(
+            &pd.join(format!("{}.approved", old.id)),
+            PENDING_MAX_AGE_SECS + 60,
+        );
         backdate(&orphan, PENDING_MAX_AGE_SECS + 60);
 
         let removed = prune_pending(&d, std::time::Duration::from_secs(PENDING_MAX_AGE_SECS));

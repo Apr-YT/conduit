@@ -281,7 +281,13 @@ fn extract_signer(path: &Path) -> Option<(String, Option<String>)> {
     // 签名者 CERT_INFO 的长度
     let mut info_len: u32 = 0;
     unsafe {
-        winapi_raw::CryptMsgGetParam(msg, CMSG_SIGNER_CERT_INFO_PARAM, 0, ptr::null_mut(), &mut info_len);
+        winapi_raw::CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_CERT_INFO_PARAM,
+            0,
+            ptr::null_mut(),
+            &mut info_len,
+        );
     }
     if info_len == 0 {
         unsafe {
@@ -331,9 +337,8 @@ fn extract_signer(path: &Path) -> Option<(String, Option<String>)> {
     let ctx = unsafe { &*(cert as *const CertContext) };
     let thumb = if !ctx.cert_encoded.is_null() && ctx.cert_encoded_len > 0 {
         use sha2::{Digest, Sha256};
-        let der = unsafe {
-            std::slice::from_raw_parts(ctx.cert_encoded, ctx.cert_encoded_len as usize)
-        };
+        let der =
+            unsafe { std::slice::from_raw_parts(ctx.cert_encoded, ctx.cert_encoded_len as usize) };
         let mut h = Sha256::new();
         h.update(der);
         Some(

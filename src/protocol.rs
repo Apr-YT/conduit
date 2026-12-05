@@ -224,7 +224,6 @@ pub fn validate_request(req: &Request) -> Result<(), String> {
     Ok(())
 }
 
-
 /// 从文件（包装的管道句柄）读取一帧，采用「空闲超时」计时（毫秒）
 ///
 /// 防线程泄漏：客户端连接后若不发送数据，read_exact 会永久阻塞工作线程。
@@ -792,7 +791,9 @@ mod tests {
     fn rejects_future_protocol_version() {
         let mut r = req(&valid_token(), "whoami");
         r.v = Some(PROTOCOL_VERSION + 1);
-        assert!(validate_request(&r).unwrap_err().contains("不支持的协议版本"));
+        assert!(validate_request(&r)
+            .unwrap_err()
+            .contains("不支持的协议版本"));
     }
 
     #[test]
@@ -1047,7 +1048,10 @@ mod tests {
         });
 
         // 等服务端管道创建完成（否则 CreateFileW 会先撞上 FILE_NOT_FOUND）
-        assert!(rx.recv().expect("服务端管道创建失败"), "CreateNamedPipeW 失败");
+        assert!(
+            rx.recv().expect("服务端管道创建失败"),
+            "CreateNamedPipeW 失败"
+        );
 
         // 客户端连接（服务端 ConnectNamedPipe 会在此刻返回）
         let cli_h = unsafe {
@@ -1301,4 +1305,3 @@ mod tests {
         );
     }
 }
-

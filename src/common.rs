@@ -109,9 +109,7 @@ pub fn data_dir() -> PathBuf {
 /// 中继直接不可用。要真正收窄，只能改令牌分发方式（例如管道侧按 caller SID
 /// 一次性换取，不再落地静态令牌），而不是从 DACL 上抹一条 ACE。
 pub fn token_path() -> PathBuf {
-    crate::config::Paths::resolve()
-        .secrets()
-        .join("token.txt")
+    crate::config::Paths::resolve().secrets().join("token.txt")
 }
 
 /// GUI 实时事件流文件（JSONL，追加写）。服务端在 exec_start/exec_done/token_rotate 等
@@ -1197,11 +1195,8 @@ pub fn ensure_token() -> io::Result<String> {
     // 旧扁平布局（v1.1）→ 分层布局（v1.2）。幂等；失败则拒绝继续（fail closed），
     // 因为"迁移到一半"会让令牌位置与代码预期不一致。
     if crate::config::needs_layout_migration(&paths) {
-        crate::config::migrate_layout(&paths).map_err(|e| {
-            io::Error::other(
-                format!("磁盘布局迁移失败，拒绝继续：{e}"),
-            )
-        })?;
+        crate::config::migrate_layout(&paths)
+            .map_err(|e| io::Error::other(format!("磁盘布局迁移失败，拒绝继续：{e}")))?;
     }
     // 秘密目录单独硬化（父目录已带 (OI)(CI) 传播，这里显式再确认一次）
     std::fs::create_dir_all(paths.secrets())?;
@@ -1427,8 +1422,7 @@ pub fn redact(s: &str) -> String {
         }
         // 独立开关：-p / --password / token
         let bare = tok.trim_start_matches('-').to_ascii_lowercase();
-        let is_switch = tok.starts_with('-')
-            && (bare == "p" || KEYS.iter().any(|k| bare == *k));
+        let is_switch = tok.starts_with('-') && (bare == "p" || KEYS.iter().any(|k| bare == *k));
         let is_bare_key = KEYS.iter().any(|k| bare == *k);
         if is_switch || is_bare_key {
             out.push(tok.to_string());
@@ -1454,13 +1448,7 @@ pub fn now_str() -> String {
 /// 这一项必须落在**审计文件**里，而不是只进会轮转覆盖的 `events.jsonl`：
 /// 事后要回答「这条以 SYSTEM 执行的命令是谁批准的」，`caller=` 只能给出调用方，
 /// 给不出批准方；批准文件在消费时就被删了，没有第二处可查。
-pub fn log_exec(
-    caller: &str,
-    pid: u32,
-    command: &str,
-    exit_code: i32,
-    approved_by: Option<&str>,
-) {
+pub fn log_exec(caller: &str, pid: u32, command: &str, exit_code: i32, approved_by: Option<&str>) {
     /* 命令文本是不可信输入：鉴权失败的请求也会走到这里记一条，
      * 客户端只要在 command 里塞 "\n[2026-01-01 ...] caller=SYSTEM exit=0 cmd=..."，
      * 就能在自己的日志行之后伪造出任意一整行审计记录。落盘前把控制字符转义掉。 */
@@ -1756,9 +1744,7 @@ mod tests {
         // 5) 断言：SYSTEM 仍为完全控制（不能把服务自己锁在外面）
         let sys_full = after.lines().any(|l| {
             parse_ace_line(l)
-                .map(|(head, perms)| {
-                    head.ends_with("SYSTEM") && perms.iter().any(|p| p == "F")
-                })
+                .map(|(head, perms)| head.ends_with("SYSTEM") && perms.iter().any(|p| p == "F"))
                 .unwrap_or(false)
         });
         assert!(
@@ -1788,8 +1774,7 @@ mod tests {
                     let h = head.to_lowercase();
                     // 首行是「目录 + 空格 + 主体」，主体本身含 `域\名`，
                     // 所以直接后缀比较，不要要求前导反斜杠。
-                    h.ends_with(&user_name)
-                        && perms.iter().any(|p| p == "R" || p == "RX")
+                    h.ends_with(&user_name) && perms.iter().any(|p| p == "R" || p == "RX")
                 })
                 .unwrap_or(false)
         });
@@ -2023,7 +2008,9 @@ mod tests {
         set_dir_acl(&base).expect("set_dir_acl 应成功");
 
         let after = icacls_show(&base);
-        let sys_full = after.lines().any(|l| l.contains("SYSTEM") && l.contains("(F)"));
+        let sys_full = after
+            .lines()
+            .any(|l| l.contains("SYSTEM") && l.contains("(F)"));
         assert!(
             sys_full,
             "set_dir_acl 之后 SYSTEM 仍未获得完全控制 (F)。\
@@ -2059,13 +2046,19 @@ mod tests {
     fn redact_masks_glued_and_url_credentials() {
         // 1) 短选项粘连：mysql/mysqldump 的标准写法，无空格、无 '='
         let out = redact("mysqldump -u root -pSecret123 db");
-        assert!(!out.contains("Secret123"), "粘连 -p 后面的口令必须被遮蔽: {out}");
+        assert!(
+            !out.contains("Secret123"),
+            "粘连 -p 后面的口令必须被遮蔽: {out}"
+        );
         assert!(out.contains("-p***"), "应保留开关名: {out}");
 
         // 2) URL 内嵌凭据：既没有 '-' 也没有 '='
         let out = redact("psql postgres://user:pw123456@db.local/app");
         assert!(!out.contains("pw123456"), "URL 里的口令必须被遮蔽: {out}");
-        assert!(out.contains("postgres://user:***@db.local/app"), "只遮口令段: {out}");
+        assert!(
+            out.contains("postgres://user:***@db.local/app"),
+            "只遮口令段: {out}"
+        );
 
         // 3) 短选项粘连规则不能把长选项当目标
         assert_eq!(redact("cargo test --release"), "cargo test --release");
@@ -2180,11 +2173,8 @@ mod tests {
     /// 这正是 fail-open 的形态：icacls 报错、函数却返回 ()。
     #[test]
     fn set_dir_acl_errors_on_missing_dir() {
-        let missing = std::env::temp_dir().join(format!(
-            "CONDUIT-missing-{}-{}",
-            std::process::id(),
-            "nope"
-        ));
+        let missing =
+            std::env::temp_dir().join(format!("CONDUIT-missing-{}-{}", std::process::id(), "nope"));
         let _ = std::fs::remove_dir_all(&missing);
         let r = set_dir_acl(&missing);
         assert!(r.is_err(), "目录不存在时 icacls 必然失败，必须返回 Err");

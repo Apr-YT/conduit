@@ -987,3 +987,25 @@ bin crate 里必须标 cfg，否则每条发布构建都会多一条警告。
 - 环境留痕：WSL 里 `/root/Conduit` 是工作副本，`/root/.cargo/config.toml` 指向
   rsproxy 镜像；Windows 侧临时脚本在 `%TEMP%\CONDUIT-wsl-setup.sh`、
   `CONDUIT-fuzz-run.sh`、`CONDUIT-fuzz-mut.sh`、`CONDUIT-fuzz-green.sh`
+
+### 2026-12-06 04:30
+
+变更：12 个源文件（`cargo fmt`，纯格式，无逻辑改动）、本文件。工具链补装
+`rustfmt` 组件（原来根本没装，所以 `cargo fmt --check` 一直报错，之前没人发现）。
+
+实情：项目从未跑过格式化，`cargo fmt --check` 一次报出 153 处差异，分布在
+`build.rs` / `common.rs` / `config.rs` / `consent.rs` / `exec.rs` / `main.rs` /
+`policy.rs` / `protocol.rs` / `server.rs` / `service.rs` / `signature.rs` /
+`winapi_raw.rs`。这一轮一次收敛，改动 646 insertions / 339 deletions，全部是拆长行、
+合并短签名、删多余空行。
+
+验证（机器填）：
+- `cargo fmt --check` → 零差异
+- `cargo test --target x86_64-pc-windows-gnu` → `247 passed / 0 failed`
+- clippy 零告警；release 构建零警告
+- 抽查 `protocol.rs` / `winapi_raw.rs` 的 diff：删空行、拆断言、合并
+  `WinVerifyTrust` 参数列表，均无语义变化
+
+未动：`docs/audit/*` 里的行号引用（`server.rs:573`、`policy.rs:425-443` 等）保持原样。
+那些是当时的审计快照，改行号反而失真；现行文档（本文件、`docs/测试说明.md`）
+已经改为按函数名引用，格式化不会再让它们失效。

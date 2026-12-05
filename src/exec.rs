@@ -187,12 +187,7 @@ pub fn writable_cwd(cwd: Option<&str>) -> bool {
 /// **结构化执行**：程序 + 参数数组，不经 `cmd.exe`。
 ///
 /// `cwd` 必须由调用方先经策略校验；此处只校验它存在且是目录。
-pub fn run_argv(
-    program: &str,
-    args: &[String],
-    cwd: Option<&str>,
-    timeout_ms: u64,
-) -> ExecResult {
+pub fn run_argv(program: &str, args: &[String], cwd: Option<&str>, timeout_ms: u64) -> ExecResult {
     let exe = match resolve_program(program) {
         Ok(p) => p,
         Err(e) => return ExecResult::error(e),
@@ -724,7 +719,9 @@ pub fn run_command(command: &str, cwd: Option<&str>, timeout_ms: u64) -> ExecRes
     }
 
     // 纵深防御（非边界，见函数文档）：拦截最直白的不可逆操作。
-    let dangerous_patterns = ["format ", "format:", "diskpart", "del /s", "rd /s", "rmdir /s"];
+    let dangerous_patterns = [
+        "format ", "format:", "diskpart", "del /s", "rd /s", "rmdir /s",
+    ];
     for pattern in dangerous_patterns {
         if trimmed.to_lowercase().contains(pattern) {
             return ExecResult::error(format!("检测到危险命令模式 '{}'，已阻止执行", pattern));
@@ -1379,9 +1376,8 @@ pub fn decode_output(bytes: &[u8]) -> String {
 /// 不含 C0/C1 控制字符（除常见空白）与 Unicode 替换符 U+FFFD。
 /// 用于在「合法 UTF-8」与「GBK 误判为 UTF-8」之间取舍。
 fn looks_like_text(s: &str) -> bool {
-    !s.chars().any(|c| {
-        (c.is_control() && c != '\r' && c != '\n' && c != '\t') || c == '\u{FFFD}'
-    })
+    !s.chars()
+        .any(|c| (c.is_control() && c != '\r' && c != '\n' && c != '\t') || c == '\u{FFFD}')
 }
 
 /// 识别 UTF-16 输出并解码；不像 UTF-16 时返回 `None`，交回原有启发式。
@@ -1478,8 +1474,7 @@ fn encode_script(s: &str) -> Vec<u8> {
 mod tests {
     use super::{
         escape_cmd_meta, new_job_id, privilege_enable_ok, prune_jobs, run_argv, run_child,
-        run_command,
-        run_script_file_in, truncate_utf8, writable_cwd, writable_program_dir,
+        run_command, run_script_file_in, truncate_utf8, writable_cwd, writable_program_dir,
     };
     use std::os::windows::io::AsRawHandle;
     use std::time::Duration;
@@ -1724,7 +1719,10 @@ mod tests {
     #[test]
     fn run_argv_rejects_missing_program() {
         let r = run_argv("definitely-not-a-real-program-xyz", &[], None, 5_000);
-        assert!(r.error.is_some(), "PATH 中不存在的程序应报错而非当成 cmd 内置执行");
+        assert!(
+            r.error.is_some(),
+            "PATH 中不存在的程序应报错而非当成 cmd 内置执行"
+        );
     }
 
     #[test]
@@ -1898,8 +1896,18 @@ mod tests {
         let a = new_job_id();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let b = new_job_id();
-        let pa: u128 = a.split('-').next().unwrap().parse().expect("前缀应是毫秒数");
-        let pb: u128 = b.split('-').next().unwrap().parse().expect("前缀应是毫秒数");
+        let pa: u128 = a
+            .split('-')
+            .next()
+            .unwrap()
+            .parse()
+            .expect("前缀应是毫秒数");
+        let pb: u128 = b
+            .split('-')
+            .next()
+            .unwrap()
+            .parse()
+            .expect("前缀应是毫秒数");
         assert!(pa <= pb, "后生成的 ID 时间前缀不得更小: {a} vs {b}");
     }
 
@@ -2089,10 +2097,18 @@ mod tests {
                 Duration::from_secs(3600 * (10 - i)),
             );
         }
-        let removed = prune_jobs(&dir, 2, Duration::ZERO, Duration::from_secs(60 * 60 * 24 * 30));
+        let removed = prune_jobs(
+            &dir,
+            2,
+            Duration::ZERO,
+            Duration::from_secs(60 * 60 * 24 * 30),
+        );
         assert_eq!(removed, 3, "应当只留最新 2 份，删掉 3 份");
         assert!(!dir.join("1000-0.json").exists(), "最旧的 json 要删");
-        assert!(!dir.join("1000-0.out").exists(), "输出要跟 json 一起删，不能留孤儿");
+        assert!(
+            !dir.join("1000-0.out").exists(),
+            "输出要跟 json 一起删，不能留孤儿"
+        );
         assert!(!dir.join("1000-0.err").exists(), "错误输出同理");
         assert!(dir.join("1004-0.json").exists(), "最新的必须留着");
         assert!(dir.join("1003-0.out").exists(), "次新的也必须留着");
@@ -2107,7 +2123,12 @@ mod tests {
         // 已结束但刚落地的：用户可能正要查
         make_job(&dir, "2001-0", "finished", Duration::from_secs(60));
         // 名额下限设为 0，逼着「数量」判据对这两个都成立，验证的只剩状态与年龄
-        let removed = prune_jobs(&dir, 0, Duration::from_secs(3600), Duration::from_secs(3600 * 24 * 7));
+        let removed = prune_jobs(
+            &dir,
+            0,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600 * 24 * 7),
+        );
         assert_eq!(removed, 0, "running 与刚落地的都不能删");
         assert!(dir.join("2000-0.out").exists());
         assert!(dir.join("2001-0.out").exists());
@@ -2118,9 +2139,19 @@ mod tests {
     fn prune_jobs_removes_only_over_age_when_under_quota() {
         let dir = job_dir("age");
         // 数量远低于 keep，但超过 7 天：仍然要删（输出可能含敏感路径与参数）
-        make_job(&dir, "3000-0", "finished", Duration::from_secs(3600 * 24 * 30));
+        make_job(
+            &dir,
+            "3000-0",
+            "finished",
+            Duration::from_secs(3600 * 24 * 30),
+        );
         make_job(&dir, "3001-0", "finished", Duration::from_secs(60));
-        let removed = prune_jobs(&dir, 200, Duration::from_secs(3600), Duration::from_secs(3600 * 24 * 7));
+        let removed = prune_jobs(
+            &dir,
+            200,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600 * 24 * 7),
+        );
         assert_eq!(removed, 1, "只该删超龄的那份");
         assert!(!dir.join("3000-0.json").exists());
         assert!(dir.join("3001-0.json").exists(), "新的那份不能删");
@@ -2131,7 +2162,12 @@ mod tests {
     fn prune_jobs_leaves_asu_prefix_alone() {
         let dir = job_dir("asu");
         // as_user 的临时文件也住在这个目录，修剪逻辑不该碰
-        make_job(&dir, "asu-4000", "finished", Duration::from_secs(3600 * 24 * 30));
+        make_job(
+            &dir,
+            "asu-4000",
+            "finished",
+            Duration::from_secs(3600 * 24 * 30),
+        );
         let removed = prune_jobs(&dir, 0, Duration::ZERO, Duration::from_secs(3600));
         assert_eq!(removed, 0, "asu- 前缀不归作业修剪管");
         assert!(dir.join("asu-4000.json").exists());
@@ -2147,7 +2183,12 @@ mod tests {
         let f = std::fs::File::options().write(true).open(&orphan).unwrap();
         f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600 * 24 * 30))
             .unwrap();
-        let removed = prune_jobs(&dir, 200, Duration::from_secs(3600), Duration::from_secs(3600 * 24 * 7));
+        let removed = prune_jobs(
+            &dir,
+            200,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600 * 24 * 7),
+        );
         assert_eq!(removed, 0, "孤儿不算一次作业删除，但文件要清掉");
         assert!(!orphan.exists(), "超龄孤儿输出必须被清掉");
         let _ = std::fs::remove_dir_all(&dir);
