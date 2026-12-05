@@ -1,7 +1,7 @@
 # l3-security-hardening
 
-> 状态：进行中（`explain` 校验与 `policy-check` 已落地并验证；这版尚未部署）
-> 更新：2026-12-06 02:35
+> 状态：进行中（`explain` 校验与 `policy-check` 已落地、部署并验证；doctor 九项全绿）
+> 更新：2026-12-06 02:40
 
 ## 当前目标
 
@@ -478,6 +478,8 @@ fuzz target 需要一个 lib 依赖（要先拆 `src/lib.rs`）。这一轮先�
   `deny  (…)` 是双空格），6/6 FAIL、exit 1 —— 正是这类「看起来对、其实没断言上」的
   静默错误，脚本第一次跑就抓到了自己的。修正后 6/6 PASS、0.4s。
 - `246 → 247 passed`，clippy 零告警。
+- 部署（02:39）：`Conduit update` 命中本地构建白名单，exit 0、**不需要 confirm**；
+  替换后 `Get-FileHash` 与 staged 一致、`doctor` 九项全绿、`policy-check.ps1` 复跑 6/6。
 
 ## 变更文件
 
@@ -580,11 +582,11 @@ CHANGELOG.md（02:35）        Fixed：explain 整串传参静默误判；Added�
   - `explain winget install 7zip.7zip` → `confirm (rule:confirm-dev-winget)`。
   - confirm 端到端：请求 → approve → 重放执行成功（`pnputil /enum-drivers` 输出
     驱动列表，exit 0）→ 二次重放回到 confirm；拒绝后再 approve 被拒（修好之后）。
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,487,510 字节
-  （与上一版字节数相同，纯属巧合，哈希不同），2026-12-06 02:00，`FileVersion = 1.5.0`，
-  SHA256 `3F45FF0EF2D754219B7F14C79CBB67833F1B6C6F1B8BF8D9960A2C25FBA72E63`。
-  已部署到 `C:\ProgramData\Conduit\Conduit.exe`，`Get-FileHash` 一致，服务 RUNNING，
-  `doctor` 结论「全部正常」。
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,489,046 字节，
+  2026-12-06 02:38，`FileVersion = 1.5.0`，
+  SHA256 `117FF176A2E6601224AE4D9774071B9ADF511C1CC5E2DDA776EC62ACFF84EE21`。
+  已部署到 `C:\ProgramData\Conduit\Conduit.exe`（`Get-FileHash` 一致），服务 RUNNING，
+  `doctor` 九项全绿。
 - 内存放大实测（部署机，见「帧体不按声明长度预分配」）：修复前 10 连接 +128.6MB，
   修复后 +0.9MB。
   历次：`4C4FC085…B8CDE64CB`（ACL 前）→ `49B670D4…CE3E814D`（ACL）→
@@ -592,7 +594,7 @@ CHANGELOG.md（02:35）        Fixed：explain 整串传参静默误判；Added�
   `00DE6A3B…112EEBFA`（管道抢注）→ `A0EFD460…56F0C2`（jobs 修剪）→
   `BD83DC1A…57D54830`（特权判据）→ `390F5D64…55F4ED3`（作业对象，2,479,796）→
   `5D0ECA49…BD2D67D6`（TTL，2,481,462）→ `9B93F131…9A94AE13`（consent 修复 + doctor 文案）→
-  本次 `3F45FF0E…FBA72E63`（帧体增量缓冲）。
+  `3F45FF0E…FBA72E63`（帧体增量缓冲）→ 本次 `117FF176…84EE21`（`explain` 校验，2,489,046）。
 
 ## 未决问题
 
@@ -625,9 +627,7 @@ CHANGELOG.md（02:35）        Fixed：explain 整串传参静默误判；Added�
    记录。这几条以前在真机上从没出现过。
 2. 若要迁到别的机器，先建信任根：`Conduit trust-publisher <已签名 exe>`，
    否则只能靠 `build_dirs` 白名单，等于「谁写得了那个目录谁就能更新服务」。
-3. 部署 02:35 这版（`explain` 校验）。注意 `update_self` 没有 allow 规则，在
-   `default_decision=confirm` 下会先落一次确认，得在 High 会话里 `approve` 后再重放。
-4. `protocol.rs` 的 fuzz 目标。卡点不是写 target，是前置条件：项目是纯 bin crate，
+3. `protocol.rs` 的 fuzz 目标。卡点不是写 target，是前置条件：项目是纯 bin crate，
    fuzz target 需要一个 lib 依赖；本机只有 stable、Windows 上 ASAN 不可用。
    两条可行路径：(a) 拆 `src/lib.rs` 把 `protocol` 暴露成 lib，在 Linux CI 上
    `cargo fuzz` 跑；(b) 不拆，用 `proptest`/手写随机字节的不变量测试覆盖同一层。
@@ -914,4 +914,7 @@ bin crate 里必须标 cfg，否则每条发布构建都会多一条警告。
   `C:\Program Files\App\app.exe` 不误伤
 
 待补（人填）：
-- 未部署：服务仍是 `3F45FF0E…FBA72E63`，新版要 `update_self`（会落 confirm，需 High 批准）
+- 已部署（02:39）：`Conduit update` **直接命中本地构建白名单**，exit 0，不需要 confirm
+  批准 —— 先前「`update_self` 无 allow 规则、会落 confirm」是推断，错了。部署后
+  `Get-FileHash` 与 staged 一致（`117FF176…84EE21`）、`doctor` 九项全绿、
+  `explain` 单 token 仍报错、`policy-check.ps1` 复跑 6/6 PASS。
