@@ -7,6 +7,21 @@
 
 ### Added
 
+- **`pending\` 的待确认请求按 TTL 自动清扫。** 以前只有访问时才顺手清，长期没人
+  处理的请求会一直躺在盘上 —— 而 `<id>.req.json` 里存着**命令原文与 cwd**，
+  等于把「这台机器上跑过什么」永久留在盘上，确认列表也越来越长。
+  新增 `consent::prune_pending(dir, max_age)`，在服务启动（两个 serve 入口）时跑一次，
+  上限 `PENDING_MAX_AGE_SECS` = 24 小时。判据是**文件 mtime** 而不是
+  `expires_at_unix`：过期只表示不能再批准，保留现场对排障有用（能看到它当时请求了
+  什么、为什么过期）；`confirm_timeout` 默认 300 秒，一天没人处理的请求已可确定是
+  僵尸。三个后缀（`.req.json` / `.approved` / `.denied`）各按自己 mtime 判断，
+  于是「请求被消费、标记还留着」这种孤儿也能清掉。目录不存在（真实运行里
+  `pending\` 从未被创建）返回 0，不报错。
+  调用点放在 `set_enabled` 之前：那一步收紧 ACL 之后非 SYSTEM 进程就删不动了。
+  验证：`prune_pending_removes_stale_and_keeps_fresh`（3 个超龄文件删除、1 个新鲜
+  请求保留）、`prune_pending_tolerates_missing_dir`。变异：把 mtime 判据改成恒真，
+  前者报 `left: 4 / right: 3` FAILED。
+
 - **`jobs\` 按数量与年龄自动修剪。** 后台作业输出原本只增不减：`Conduit jobs`
   每次把目录里所有 `.json` 读进内存排序，几千份之后列表本身开始拖；`.out` 是完整
   stdout，一次 `cargo build` 几十 MB，压在系统盘上没有上限。

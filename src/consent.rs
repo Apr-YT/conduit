@@ -44,6 +44,17 @@ use crate::policy::Action;
 /// 确认请求子目录名
 pub const PENDING_DIR: &str = "pending";
 
+/// 待确认请求在盘上的最长存活时长（秒）：24 小时。
+///
+/// `confirm_timeout` 默认只有 300 秒，一天都没人处理的请求基本是僵尸。不删的代价是
+/// `pending\` 只增不减，而 `<id>.req.json` 里存着**命令原文与 cwd** —— 相当于把
+/// 「这个机器上跑过什么」永久留在盘上，还占着确认列表。
+///
+/// 为什么按文件落地时间而不是 `expires_at_unix`：过期只表示「不能再批准」，
+/// 保留现场对排障有价值（用户能看到它为什么过期、当时请求了什么）。
+/// 给一个上限比「过期即删」更合适。
+pub const PENDING_MAX_AGE_SECS: u64 = 24 * 3600;
+
 /// 一条待确认请求（写入 `<rid>.req.json`）
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PendingRequest {
@@ -267,6 +278,41 @@ pub fn cleanup(dir: &Path, id: &str) {
     for suffix in [".req.json", ".approved", ".denied"] {
         let _ = std::fs::remove_file(pd.join(format!("{id}{suffix}")));
     }
+}
+
+/// 清掉长期无人处理的待确认请求与残留标记，返回删除的文件数。
+///
+/// 三个后缀都按各自的 mtime 判断：`.req.json` 是请求本体，`.approved` /
+/// `.denied` 是处理标记。三者通常同一时刻落地，所以会一起超龄；分开判断的好处是
+/// 「请求被删了、标记还留着」这种孤儿也能被清掉，不需要先重建请求。
+///
+/// 目录不存在（真实运行里 `pending\` 从未被创建）或读不动时返回 0，不报错 ——
+/// 这是启动路径，清理失败不该拦住服务。
+pub fn prune_pending(dir: &Path, max_age: std::time::Duration) -> usize {
+    let pd = pending_dir(dir);
+    let Ok(entries) = std::fs::read_dir(&pd) else {
+        return 0;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(max_age)
+        .unwrap_or(UNIX_EPOCH);
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.ends_with(".req.json")
+            || name.ends_with(".approved")
+            || name.ends_with(".denied"))
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        if mtime < cutoff && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// 读取单条待确认请求
@@ -580,6 +626,54 @@ mod tests {
         assert!(pending_dir(&d).join(format!("{}.denied", req.id)).exists());
         // 被拒绝的请求不得被批准使用
         assert_eq!(take_approval(&d, &a), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---------- pending\ 的 TTL 清扫 ----------
+
+    /// 把文件的修改时间往前推 `secs` 秒。
+    fn backdate(path: &Path, secs: u64) {
+        let t = SystemTime::now() - std::time::Duration::from_secs(secs);
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    #[test]
+    fn prune_pending_removes_stale_and_keeps_fresh() {
+        let d = tmp("prune-old");
+        // 旧请求 + 它的批准标记（请求与标记一起超龄）
+        let old = create(&d, "u", 1, &act("Spooler"), Some("Spooler"), 60, None).unwrap();
+        approve(&d, &old.id, "TEST\\admin").unwrap();
+        // 孤儿标记：没有对应请求的 .approved（请求可能已被 take_approval 消费掉）
+        let orphan = pending_dir(&d).join("deadbeef.approved");
+        std::fs::write(&orphan, "deadbeef").unwrap();
+        // 新鲜请求，必须留着
+        let fresh = create(&d, "u", 2, &act("Print Spooler"), Some("Print Spooler"), 60, None)
+            .unwrap();
+
+        let pd = pending_dir(&d);
+        backdate(&pd.join(format!("{}.req.json", old.id)), PENDING_MAX_AGE_SECS + 60);
+        backdate(&pd.join(format!("{}.approved", old.id)), PENDING_MAX_AGE_SECS + 60);
+        backdate(&orphan, PENDING_MAX_AGE_SECS + 60);
+
+        let removed = prune_pending(&d, std::time::Duration::from_secs(PENDING_MAX_AGE_SECS));
+        assert_eq!(removed, 3, "旧请求、旧批准、孤儿标记都应被清掉");
+        assert!(!pd.join(format!("{}.req.json", old.id)).exists());
+        assert!(!pd.join(format!("{}.approved", old.id)).exists());
+        assert!(!orphan.exists());
+        assert!(
+            pd.join(format!("{}.req.json", fresh.id)).exists(),
+            "未超龄的请求不得被清"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prune_pending_tolerates_missing_dir() {
+        let d = tmp("prune-nodir");
+        // 真实运行里 pending\ 从未被创建过，启动清理必须静默跳过
+        assert_eq!(prune_pending(&d, std::time::Duration::from_secs(86400)), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

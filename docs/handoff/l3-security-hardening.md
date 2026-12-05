@@ -78,8 +78,13 @@
 
 ## 还没做的（按价值排）
 
-1. `pending\` 无 TTL 清扫 —— 只在访问时清理，长期无人批准时请求文件会一直堆着
-   （里面含命令原文与 cwd，属于敏感内容长期驻留）。
+**代码侧的待办已清空。** 最后一条 `pending\` 无 TTL 清扫已在 00:35 补上（见下节）。
+剩下的都不属于「读代码就能改」的范畴，需要运维或用户拍板：
+
+1. 部署新 exe（`Conduit update`），顺带让 `ensure_service_acl` 重写部署机的目录 ACL。
+2. 部署后手工收 `policy.toml` 里四条 `allow-dev-*`（覆盖系统配置，不可逆）。
+3. 真实 confirm 通道端到端演练（要等 1、2 落地）。
+4. `protocol.rs` 的 fuzz 目标。
 
 （「超时杀树可能留 SYSTEM 孤儿」见「超时杀树改走作业对象」，「命名管道没有首实例保护」
 见「管道抢注防护」，「`jobs\` 无上限」见「作业目录修剪」，「`events.jsonl` 两代轮转」
@@ -264,6 +269,25 @@ handoff 里剩的最后一条硬缺陷：**超时杀树可能留 SYSTEM 孤儿**
 「被杀掉了」。去掉引号后才真跑起来（临时目录路径不含空格，够用）。补了
 `inner-started` 标记断言「孙进程确实执行到自己的第一行」，才排除这种假绿。
 
+## pending 的 TTL 清扫（2026-12-06 00:35 已完成）
+
+handoff 上最后一条代码待办。`pending\` 原本只在被访问时顺手清理，没有定期清扫：
+长期没人处理的请求会一直躺在盘上，而 `<id>.req.json` 里存着**命令原文与 cwd** ——
+等于把「这台机器上跑过什么」永久留在盘上，`Conduit pending` 的列表也越来越长。
+
+`consent::prune_pending(dir, max_age)`，上限 `PENDING_MAX_AGE_SECS` = 24 小时，
+在服务启动的两个 serve 入口各调一次（和 `prune_jobs` 同一个位置、同样在
+`set_enabled` 之前 —— 收紧 ACL 之后非 SYSTEM 删不动）。
+
+判据用**文件 mtime** 而不是 `expires_at_unix`：过期只表示「不能再批准」，留着现场
+对排障有价值（用户能看到它当时请求了什么、为什么过期）；`confirm_timeout` 默认 300 秒，
+一天没人处理的请求已可确定是僵尸。三个后缀（`.req.json` / `.approved` / `.denied`）
+各按自己的 mtime 判断，于是「请求被消费、标记还留着」这种孤儿标记也能清掉，
+不必先重建请求。
+
+目录不存在（真实运行里 `pending\` 从未创建过）或读不动时返回 0，不报错 ——
+这是启动路径，清理失败不该拦住服务。
+
 ## 变更文件
 
 ```
@@ -299,6 +323,9 @@ src/exec.rs（00:25）         超时杀树改走作业对象：exec_job 加 SIL
                             返回前 CloseHandle(child_job)；spawn_background_builder 显式绑定全局 Job
 src/winapi_raw.rs（00:25）   TerminateJobObject、JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
 docs/测试说明.md（00:25）    238 个测试、exec 40→42、变异 31–32
+src/consent.rs（00:35）      PENDING_MAX_AGE_SECS、prune_pending + 2 测试
+src/server.rs（00:35）       两个 serve 入口调用 prune_pending（在 set_enabled 之前）
+docs/测试说明.md（00:35）    240 个测试、consent 13→15、变异 33、范围 15–33
 docs/handoff/l3-security-hardening.md  本文件
 docs/handoff/CURRENT        指向本任务
 project.yaml                current_task / handoff / last_reconciled
@@ -306,10 +333,10 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**238 passed / 0 failed**
-  （2026-12-06 00:22 全量复跑）。
+- `cargo test --target x86_64-pc-windows-gnu`：**240 passed / 0 failed**
+  （2026-12-06 00:32 全量复跑）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
-- 变异验证九处，均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
+- 变异验证十七处（17–33），均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
   - 18 `parse_approval` 丢掉 `by` → `approve_then_replay_is_allowed_once` FAILED
   - 19 `VS_FIXEDFILEINFO` 偏移退回 `add(1)/add(2)` → 读到 `1.0.1.5`，断言 FAILED
@@ -331,11 +358,13 @@ project.yaml                current_task / handoff / last_reconciled
     `child_job_close_kills_grandchildren_after_parent_exits` FAILED（孙进程活下来）
   - 32 `exec_job` 去掉 `SILENT_BREAKAWAY_OK` → `child_is_bound_to_kill_on_close_job`
     的绑定前断言 FAILED（`left: 1`）
+  - 33 `prune_pending` 的 mtime 判据改成恒真 → `prune_pending_removes_stale_and_keeps_fresh`
+    FAILED（`left: 4 / right: 3`，新鲜请求被误删）
 - 超时清理路径实测：`ping -n 20 127.0.0.1` + `timeout_ms=800` → `timed_out=true`，
   0.83s 返回，临时打点确认 `killed_by_job=true`（真走 Job，不是回落 taskkill）。
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,479,796 字节，
-  2026-12-06 00:22，`FileVersion = 1.5.0`，
-  SHA256 `390F5D644707B8C8BEB55DAD1C3FB3D8D551A68CFD1B9C349D53C62CF55F4ED3`。
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,481,462 字节，
+  2026-12-06 00:32，`FileVersion = 1.5.0`，
+  SHA256 `5D0ECA4924B7212E1C5B378CAD3CDF7BA7947E1C19B4AB78BDDAEE99BD2D67D6`。
   历次：`4C4FC085…B8CDE64CB`（ACL 前）→ `49B670D4…CE3E814D`（ACL）→
   `A3B33652…7EC043071`（作业 ID）→ `B5CCCB40…379A10D5`（doctor）→
   `00DE6A3B…112EEBFA`（管道抢注）→ `A0EFD460…56F0C2`（jobs 修剪）→
@@ -364,9 +393,9 @@ project.yaml                current_task / handoff / last_reconciled
   `claim_and_delete` 抢占、一次性消费这几件事，只在单测与集成测试里跑过，
   没在真实 DACL 下验证。**这一轮没做成的原因已查明**：中继目录的 exe 对非提权
   会话不可执行，请求根本没发出去，`pending\` 自然不存在。ACL 修复部署后重试。
-- **运维三条里已修两条**：`events.jsonl` 两代轮转（已改代数链，23:20）、超时杀进程树
-  留 SYSTEM 孤儿（已改作业对象，00:25）。剩下 `pending\` 无 TTL 定期清扫（只在访问时
-  清）。`protocol.rs` 仍无 fuzz 目标。
+- **运维三条已全部修完**：`events.jsonl` 两代轮转（已改代数链，23:20）、超时杀进程树
+  留 SYSTEM 孤儿（已改作业对象，00:25）、`pending\` 无 TTL 清扫（已补，00:35）。
+  `protocol.rs` 仍无 fuzz 目标。
 - **提交用了 `--no-verify`**：`dc55c36` 提交时 `CURRENT` 还指向已完成的
   `l2c-session-end-write`（scope 仅 `docs/, scripts/`）。本文件落地后，
   后续提交通道恢复正常。
@@ -556,3 +585,18 @@ release 2,479,796 字节，SHA256 `390F5D64…55F4ED3`。
 3. `child_job_close_kills_grandchildren_after_parent_exits` 第一版假绿：`start "" /b`
    带引号路径在本机报 filename syntax 错，孙进程压根没起来。补 `inner-started` 标记
    断言才排除。
+
+### 2026-12-06 00:35
+
+`pending\` 的 TTL 清扫。改动：`src/consent.rs`（`PENDING_MAX_AGE_SECS = 24h`、
+`prune_pending` + 2 测试）、`src/server.rs`（两个 serve 入口调用，均在 `set_enabled`
+之前）、`README.md`（确认通道一节补上限说明）、`CHANGELOG.md`（Added +1）、
+`docs/测试说明.md`（240 个、consent 15、变异 33）、本文件。
+
+验证：240 passed / 0 failed；clippy 零告警；变异 33 真红并还原（含 touch）；
+release 2,481,462 字节，SHA256 `5D0ECA49…BD2D67D6`。
+
+到这一步，handoff「还没做的」里的代码项全部清空，剩下的都要等部署与用户拍板。
+判据选择的理由值得记一笔：没有按 `expires_at_unix` 删，因为过期只表示不能批准，
+现场留着才能排障；改成「按落地时间给 24 小时上限」，既控制敏感内容驻留，又保住
+一天的窗口。

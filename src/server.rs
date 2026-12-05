@@ -1278,6 +1278,12 @@ pub fn run_pipe_server_forever() {
         exec::JOB_PRUNE_MIN_AGE,
         exec::JOB_MAX_AGE,
     );
+    // 待确认请求同理放在 ACL 收紧之前：`pending\` 里存的是命令原文与 cwd，
+    // 长期没人处理就是敏感内容一直躺在盘上，而收紧之后非 SYSTEM 删不动。
+    consent::prune_pending(
+        &common::data_dir(),
+        std::time::Duration::from_secs(consent::PENDING_MAX_AGE_SECS),
+    );
     /* 再加固目录 ACL / 建启用标志，最后读令牌 —— 顺序与 run_pipe_server 一致：
      * ensure_token 会复验目录 DACL，ACL 还没固化时先读会让复验失败。 */
     if let Err(e) = common::set_enabled(true) {
@@ -1386,6 +1392,13 @@ pub fn run_pipe_server(stop_event: winapi_raw::HANDLE) -> Result<(), String> {
         exec::JOB_KEEP,
         exec::JOB_PRUNE_MIN_AGE,
         exec::JOB_MAX_AGE,
+    );
+
+    // 待确认请求按落地时长清：confirm 窗口本来只有 `confirm_timeout`（默认 300s），
+    // 一天还没人处理的就是僵尸文件，里面是命令原文与 cwd。
+    consent::prune_pending(
+        &dir,
+        std::time::Duration::from_secs(consent::PENDING_MAX_AGE_SECS),
     );
 
     let stop_event_usize = stop_event as usize;
