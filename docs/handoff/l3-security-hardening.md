@@ -103,10 +103,13 @@ project.yaml                current_task / handoff / last_reconciled
 - **运行中的服务仍是旧二进制**：`C:\ProgramData\Conduit\Conduit.exe` 是 2026-12-01
   那份（2,426,470 字节），新构建只在 `target\` 下。部署走 `Conduit update <exe>`，
   有签名门控（`trusted_publishers` + 版本不降级 + 20s 健康检查回滚）。
-- **已部署机器的 ACL 仍是 `(R)`**：`set_dir_acl` 由服务启动时的 `ensure_service_acl`
-  调用，只改代码不重装不生效。换上新 exe 后服务重启即修；也可以手工
-  `icacls C:\ProgramData\Conduit /grant:r "<安装用户>:(OI)(CI)(RX)"` 一次补上。
-  子目录 `jobs/logs/secrets/state` 是各自独立调 `set_one_dir_acl` 的，同样要重跑。
+- **已部署机器的 ACL 仍是 `(R)`，且当前会话改不动它。** `set_dir_acl` 由服务启动时的
+  `ensure_service_acl` 调用，只改代码不重装不生效。2026-12-05 22:26 实测：
+  `icacls C:\ProgramData\Conduit /grant:r "KING\Administrator:(OI)(CI)(RX)"` 返回
+  `Access is denied` —— Medium 完整性会话对该目录没有 `WRITE_DAC`，改 ACL 本身就要
+  管理员。所以这条路只有两个走法：管理员身份跑一次 `icacls`，或换上新 exe 让服务
+  重启时自己重写（推荐后者，和代码保持一致）。`jobs/logs/secrets/state` 四个子目录
+  是各自独立调 `set_one_dir_acl` 的，同样要落到。
 - **confirm 通道在真实运行中零实战**：`C:\ProgramData\Conduit` 下没有 `pending\`
   目录，说明这套流程从未被真实请求触发过。`pending\` 的创建 ACL、批准文件写入、
   `claim_and_delete` 抢占、一次性消费这几件事，只在单测与集成测试里跑过，
@@ -180,3 +183,17 @@ project.yaml                current_task / handoff / last_reconciled
 逼人退回 `--no-verify`，等于把整个闸门废掉。
 
 正因为要先修 hook 才能提交，本次 scope 扩到 `scripts/`。
+
+### 2026-12-05 22:26
+
+两次提交：`17acca7`（hook）、`5a66cef`（ACL + 文档），已 push，远端 `5a66cef`，
+ahead/behind `0 0`。
+
+想绕过「部署」直接验 confirm 通道，试了手工补 ACL，走不通：
+`icacls C:\ProgramData\Conduit /grant:r "KING\Administrator:(OI)(CI)(RX)"` →
+`Access is denied`。Medium 完整性会话对该目录没有 `WRITE_DAC`，改 ACL 这一步本身
+就要管理员。所以 confirm 端到端演练必须先部署（或管理员跑一次 icacls），
+不是流程问题，是权限边界问题。
+
+代码层该做的都做完了：`RX` 的 DACL 断言在临时目录上真机跑过（219 passed 里的
+`set_dir_acl_grants_execute_to_installed_user` 不是 mock），变异 20 能红。
