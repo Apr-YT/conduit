@@ -143,26 +143,45 @@ struct LogFile {
     /// true=每条即时 flush（events.jsonl，GUI 实时信息流要求低延迟）；
     /// false=阈值批量 flush（exec.log 审计，平衡吞吐与实时性）。
     realtime: bool,
+    /// 轮转保留的历史代数（不含当前文件）。
+    generations: u32,
+}
+
+/// 按代数链轮转：`current → .1`，`.1 → .2` …，最旧的 `.N` 删除。
+///
+/// 原实现只把当前文件改名 `.1` 就结束，上一份 `.1` 被直接覆盖 —— 实际只留两代。
+/// `exec.log` 是审计证据（README 承诺「长期保留」），2MB 一段意味着活跃机器上
+/// 几小时就能把前一天的记录顶掉。
+fn rotate_chain(path: &Path, generations: u32) {
+    let gen = |n: u32| -> PathBuf {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(format!(".{n}"));
+        PathBuf::from(s)
+    };
+    // 从最旧往新倒着挪；链尾的 `.generations` 会被上一步 rename 直接覆盖，
+    // 不需要额外的 remove —— 单独删它反而是死代码（第一次写在这里，测试咬不住）。
+    for n in (1..generations).rev() {
+        let _ = std::fs::rename(gen(n), gen(n + 1));
+    }
+    let _ = std::fs::rename(path, gen(1));
 }
 
 impl LogFile {
-    fn open(path: &Path, realtime: bool) -> io::Result<Self> {
+    fn open(path: &Path, realtime: bool, generations: u32) -> io::Result<Self> {
         let f = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(LogFile {
             // 64KB 内部缓冲：单条大写入可批量；阈值 flush 时仍有足够余量
             writer: std::io::BufWriter::with_capacity(64 * 1024, f),
             path: path.to_path_buf(),
             realtime,
+            generations,
         })
     }
 
-    /// 轮转：先 flush 现有缓冲落盘（避免丢失），再把旧文件改名 .1，最后原地重开新句柄。
+    /// 轮转：先 flush 现有缓冲落盘（避免丢失），再把旧文件改名 `.1`，最后原地重开新句柄。
     fn rotate(&mut self) {
         let _ = self.writer.flush();
-        let mut name = self.path.as_os_str().to_os_string();
-        name.push(".1");
-        let backup = PathBuf::from(name);
-        let _ = std::fs::rename(&self.path, &backup);
+        rotate_chain(&self.path, self.generations);
         if let Ok(f) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -236,11 +255,20 @@ fn exec_log_path() -> PathBuf {
     logs_dir().join("exec.log")
 }
 
+/// 事件流保留 5 代（当前 + `.1`…`.5`），约 12MB 上限。
+const EVENTS_GENERATIONS: u32 = 5;
+
+/// 审计日志保留 10 代（当前 + `.1`…`.10`），约 22MB 上限。
+///
+/// 比事件流多：`exec.log` 是事后追责的唯一长期凭据，`events.jsonl` 只是实时视图。
+/// 仍然有上限——真要长期存档，得靠外部日志收集，不是本地文件能解决的。
+const EXEC_GENERATIONS: u32 = 10;
+
 fn build_logger() -> Option<Logger> {
     let dir = logs_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let events = LogFile::open(&events_log_path(), true).ok()?;
-    let exec = LogFile::open(&exec_log_path(), false).ok()?;
+    let events = LogFile::open(&events_log_path(), true, EVENTS_GENERATIONS).ok()?;
+    let exec = LogFile::open(&exec_log_path(), false, EXEC_GENERATIONS).ok()?;
     Some(Logger {
         events: Mutex::new(events),
         exec: Mutex::new(exec),
@@ -266,7 +294,7 @@ pub fn flush_logs() {
 }
 
 /// 追加一条 GUI 实时事件（调用方构造 JSON 对象；禁止写入令牌明文/命令输出全文）。
-/// 超 2MB 自动轮转（改名 .1）。优先走常驻缓冲句柄（无逐次 Open+Append 开销），
+/// 超 2MB 自动按代数链轮转（`.1`…`.5`）。优先走常驻缓冲句柄（无逐次 Open+Append 开销），
 /// 句柄不可用时回退旧逻辑逐次写。
 pub fn log_event(event: serde_json::Value) {
     let mut line = serde_json::to_string(&event).unwrap_or_default();
@@ -277,18 +305,15 @@ pub fn log_event(event: serde_json::Value) {
             return;
         }
     }
-    append_with_rotate(events_log_path(), line.as_bytes());
+    append_with_rotate(events_log_path(), line.as_bytes(), EVENTS_GENERATIONS);
 }
 
 /// 兜底：逐次打开并追加（仅当常驻句柄不可用 / 锁 poison 时走此路径，保证不丢日志）。
-fn append_with_rotate(path: PathBuf, data: &[u8]) {
+fn append_with_rotate(path: PathBuf, data: &[u8], generations: u32) {
     const MAX_LOG: u64 = 2 * 1024 * 1024;
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > MAX_LOG {
-            let mut name = path.as_os_str().to_os_string();
-            name.push(".1");
-            let backup = PathBuf::from(name);
-            let _ = std::fs::rename(&path, &backup);
+            rotate_chain(&path, generations);
         }
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
@@ -1466,7 +1491,7 @@ pub fn log_exec(
             return;
         }
     }
-    append_with_rotate(exec_log_path(), line.as_bytes());
+    append_with_rotate(exec_log_path(), line.as_bytes(), EXEC_GENERATIONS);
 }
 
 /// 把会破坏「一行一条记录」的字符替换成可见转义。
@@ -1488,6 +1513,81 @@ fn escape_log_inline(s: &str) -> String {
 #[allow(clippy::assertions_on_constants)] // 常量契约断言是有意的（防常量被默默改动）
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotate_chain_keeps_requested_generations() {
+        let dir = std::env::temp_dir().join(format!(
+            "CONDUIT-rotate-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cur = dir.join("x.log");
+
+        // current=A, .1=B, .2=C, .3=D, .4=E；代数 4 → 保留 .1..4，
+        // 原来的 .4 会被 .3 顶掉（链尾由 rename 覆盖，不是单独删）。
+        for (name, body) in [
+            ("x.log", "A"),
+            ("x.log.1", "B"),
+            ("x.log.2", "C"),
+            ("x.log.3", "D"),
+            ("x.log.4", "E"),
+        ] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+
+        rotate_chain(&cur, 4);
+
+        assert_eq!(std::fs::read_to_string(dir.join("x.log.1")).unwrap(), "A");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("x.log.2")).unwrap(),
+            "B",
+            "第二代必须是原来 .1 的内容，说明中间各代确实整体后移了"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("x.log.4")).unwrap(), "D");
+        assert!(
+            !dir.join("x.log.5").exists(),
+            "代数上限之外不得出现新文件，否则总量会随轮转次数无限增长"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_file_rotates_chain_when_exceeding_max() {
+        let dir = std::env::temp_dir().join(format!(
+            "CONDUIT-rotate-live-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("e.log");
+
+        // 超过 2MB 阈值，下一次写入必须先轮转再落盘
+        let padding = "x".repeat(1024);
+        let mut body = String::new();
+        while body.len() < 2 * 1024 * 1024 + 16 {
+            body.push_str(&padding);
+        }
+        std::fs::write(&path, &body).unwrap();
+
+        let mut lf = LogFile::open(&path, true, 3).unwrap();
+        lf.write_line(b"new\n");
+        lf.flush();
+
+        assert!(dir.join("e.log.1").exists(), "超过阈值必须轮转");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "new\n",
+            "轮转后当前文件里只该有这次新写入的内容"
+        );
+        assert!(
+            std::fs::metadata(dir.join("e.log.1")).unwrap().len() >= 2 * 1024 * 1024,
+            "旧内容必须整体进 .1，而不是被截断或丢掉"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 运行 icacls 并返回 stdout（用于断言 ACL 内容）。
     fn icacls_show(dir: &std::path::Path) -> String {

@@ -314,7 +314,8 @@ Conduit deny <id>
 ### 实时事件流
 
 服务端在关键节点向 `%ProgramData%\Conduit\logs\events.jsonl` 追加 JSONL，每行一个对象。  
-`Conduit tail` 按字节偏移增量读取，文件超过 2MB 时改名为 `.1` 再重写。
+`Conduit tail` 按字节偏移增量读取；文件超过 2MB 时按代数链轮转（`.1`…`.5`，约 12MB 上限）。
+`exec.log` 用同一套链，保留 10 代（约 22MB）——它是事后追责的凭据，比实时流多留几代。
 
 每次执行的完整轨迹是三条事件，用 `run_id` 串起来：
 

@@ -60,6 +60,18 @@
 
 ### Changed
 
+### Changed
+
+- **`events.jsonl` / `exec.log` 的轮转从「只留一代」改成代数链。** 原实现改名 `.1`
+  就结束，下一次轮转直接把 `.1` 覆盖掉，实际只有当前 + 一代（4MB）。`exec.log` 是
+  事后追责的唯一长期凭据（README 写着「长期保留」），活跃机器上几小时就能把前一天的
+  记录顶掉。现在 `rotate_chain` 按代数整体后移：事件流保留 5 代（约 12MB），审计日志
+  保留 10 代（约 22MB）。仍然是上限 —— 真要长期存档得靠外部收集，不是本地文件能解决的。
+  链尾的 `.N` 由最后一次 rename 覆盖，不需要单独 `remove`（第一版写过这个删除，
+  测试咬不住，说明是死代码，已删）。
+  变异验证：把链循环改成空循环后 `rotate_chain_keeps_requested_generations` FAILED；
+  把阈值改成 `u64::MAX` 后 `log_file_rotates_chain_when_exceeding_max` FAILED。
+
 - **默认策略收紧：包管理器与驱动安装不再自动放行。** `winget` / `choco` / `scoop` /
   `pnputil` 从 argv 自动允许组移入 confirm 组。这四个程序的价值就是「以 SYSTEM
   执行第三方脚本」（MSI 的 install script、Chocolatey 的 PowerShell 包脚本）或
@@ -76,6 +88,16 @@
   参数。下游调用点只有 `server.rs` 与 `main.rs`，已同步。
 
 ### Fixed
+
+- **`enable_privilege` 把「返回 TRUE 但特权没启用」当成成功，失败也不留痕。**
+  `AdjustTokenPrivileges` 在 token 里没有该特权时**返回 TRUE**，只把 `GetLastError`
+  置成 `ERROR_NOT_ALL_ASSIGNED(1300)`。原实现只看返回值，于是降权链失败时拼进错误
+  信息的 `SeAssign=true` 是假的，往下只能从「Access is denied」倒推。
+  两处修：判据抽成纯函数 `privilege_enable_ok(ok, last_err)`，`1300` 视为失败；
+  调用前 `SetLastError(0)` —— 这个 API 成功时不清理 last_err，不清零就无法分辨
+  「这次真成功」和「上一次残留的 1300」。失败时写 `privilege_enable_failed` 事件，
+  带 `priv` / `stage` / `last_err`（原来只返回 bool，调用方拼进错误串后错误码就丢了）。
+  变异验证：判据退回 `ok != 0` 后 `privilege_enable_ok_rejects_not_all_assigned` FAILED。
 
 - **判定与执行之间补了 PATH 解析门。** 策略按程序名匹配（`program = "git"`），
   实际执行按服务进程（SYSTEM）的**机器级** PATH 解析成绝对路径，两者之间原本没有

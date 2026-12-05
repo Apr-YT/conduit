@@ -78,12 +78,12 @@
 
 ## 还没做的（按价值排）
 
-1. **`enable_privilege` 失败不留痕**：只返回 bool，降权链路排障时没有线索。
-2. `pending\` 无 TTL 清扫、`events.jsonl` 两代轮转、超时杀树后可能留 SYSTEM 孤儿
+1. `pending\` 无 TTL 清扫、超时杀树后可能留 SYSTEM 孤儿
    （建议 Job Object，代码里已有 Job，但 `taskkill` 路径没走它）。
 
-（原第 1 条「命名管道没有首实例保护」见「管道抢注防护」，原第 2 条「`jobs\` 无上限」
-见「作业目录修剪」，原「没有 `Conduit doctor`」更早已补。）
+（原「命名管道没有首实例保护」见「管道抢注防护」，「`jobs\` 无上限」见「作业目录修剪」，
+「`events.jsonl` 两代轮转」与「`enable_privilege` 失败不留痕」见「特权判据与日志轮转」，
+「没有 `Conduit doctor`」更早已补。）
 
 ## doctor 补的三项（2026-12-05 22:45 已完成）
 
@@ -189,6 +189,33 @@ WARN 旧规则    4 条已收紧的 allow 规则仍在生效（winget/choco/scoo
 返回空、看起来像"文件全被删了"。判断修剪结果必须先 `icacls /reset /T` 复位再列，
 否则会拿到假结论。
 
+## 特权判据与日志轮转（2026-12-05 23:20 已完成）
+
+两处独立的小修：
+
+**`enable_privilege` 的假成功。** `AdjustTokenPrivileges` 在 token 里没有该特权时
+**返回 TRUE**，只把 `GetLastError` 置为 `ERROR_NOT_ALL_ASSIGNED(1300)`。原实现
+`ok != 0` 就返回 true，于是降权链失败时拼进错误信息的 `SeAssign=true` 是假的 ——
+排查「以调用方身份创建进程失败」时，这个字段反而把人引向错误方向。
+改三处：判据抽成 `privilege_enable_ok(ok, last_err)`（1300 算失败）；调用前
+`SetLastError(0)`（这个 API 成功时不清理 last_err，不清零就分不清「这次真成功」与
+「上次残留」）；失败写 `privilege_enable_failed` 事件（`priv` / `stage` / `last_err`）。
+
+**日志只留一代。** `rotate` 把当前文件改名 `.1` 就结束，下一次轮转覆盖 `.1`，
+实际只有 4MB。`exec.log` 是事后追责的唯一长期凭据，README 写着「长期保留」，
+活跃机器几小时就能把前一天顶掉。新增 `rotate_chain(path, generations)` 做整链后移：
+事件流 5 代（约 12MB）、审计日志 10 代（约 22MB）。
+
+第一版在链里加了 `remove_file(gen(generations))` 删最旧，后来发现链尾本来就会被
+上一步 rename 覆盖 —— 单独删除是死代码，测试也咬不住它（我造了 `.5` 想让断言红，
+才发现 `.4` 是被 `.3` 覆盖的，删与不删结果一样）。删掉后改用「链循环改空」做变异，
+`log_file_rotates_chain_when_exceeding_max` 与 `rotate_chain_keeps_requested_generations`
+都能真红。
+
+真机演练没跑成：前台 `Conduit server` 不写 `service_start`（那是服务模式的），
+2.1MB 的旧 `events.jsonl` 放着也没触发轮转。改用 `LogFile` 的单元测试覆盖阈值分支，
+比从外面喂数据更直接。
+
 ## 变更文件
 
 ```
@@ -226,8 +253,8 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**233 passed / 0 failed**
-  （2026-12-05 23:04 全量复跑）。
+- `cargo test --target x86_64-pc-windows-gnu`：**236 passed / 0 failed**
+  （2026-12-05 23:21 全量复跑）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
 - 变异验证九处，均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
@@ -244,12 +271,15 @@ project.yaml                current_task / handoff / last_reconciled
   - 25 `image_allowed` 恒 true → `image_allowed_rejects_foreign_image` FAILED
   - 26 `prune_jobs` 的 `excess` 恒 0 → `prune_jobs_keeps_newest_n_and_removes_outputs` FAILED
   - 27 去掉 `running` 守卫 → `prune_jobs_spares_running_and_fresh` FAILED
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,474,915 字节，
-  2026-12-05 23:05，`FileVersion = 1.5.0`，
-  SHA256 `A0EFD460AF9DE9BE1795ACBDB0C9050D3C9D856BC8AFF8B0DD1A67500B56F0C2`。
+  - 28 `privilege_enable_ok` 只看 `ok != 0` → `privilege_enable_ok_rejects_not_all_assigned` FAILED
+  - 29 链循环改成 `1..1` → `rotate_chain_keeps_requested_generations` FAILED
+  - 30 轮转阈值改成 `u64::MAX` → `log_file_rotates_chain_when_exceeding_max` FAILED
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,477,945 字节，
+  2026-12-05 23:22，`FileVersion = 1.5.0`，
+  SHA256 `BD83DC1AB1E97E3D6D2B34AFCEFF0D65393ABC5DF2D37A0C16D1F99357D54830`。
   历次：`4C4FC085…B8CDE64CB`（ACL 前）→ `49B670D4…CE3E814D`（ACL）→
   `A3B33652…7EC043071`（作业 ID）→ `B5CCCB40…379A10D5`（doctor）→
-  `00DE6A3B…112EEBFA`（管道抢注）→ 本次。
+  `00DE6A3B…112EEBFA`（管道抢注）→ `A0EFD460…56F0C2`（jobs 修剪）→ 本次。
 
 ## 未决问题
 
@@ -427,3 +457,20 @@ release 2,474,915 字节，SHA256 `A0EFD460…56F0C2`；
 
 踩到的判断陷阱：`Get-ChildItem` 在 ACL 收紧后返回空，**不是文件被删而是读不到**。
 第一轮演练差点写成「全部被删」，靠 `icacls /reset /T` 复位后才看到真实结果。
+
+### 2026-12-05 23:20
+
+特权判据 + 日志代数链。改动：`src/winapi_raw.rs`（`ERROR_NOT_ALL_ASSIGNED`、
+`SetLastError`）、`src/exec.rs`（`privilege_enable_ok`、`enable_privilege` 三段重写
++ `privilege_enable_failed` 事件 + 1 测试）、`src/common.rs`（`rotate_chain`、
+`LogFile.generations`、`EVENTS_GENERATIONS=5` / `EXEC_GENERATIONS=10`、
+`append_with_rotate` 加参数 + 2 测试）、`README.md`（轮转说明）、
+`CHANGELOG.md`（Changed +1、Fixed +1）、`docs/测试说明.md`（236 个、common 22、
+exec 40、变异 28–30）、本文件。
+
+验证：236 passed / 0 failed；clippy 零告警；变异 28、29、30 真红并还原（含 touch）；
+release 2,477,945 字节，SHA256 `BD83DC1A…57D54830`；`exec whoami` 仍为 SYSTEM。
+
+一处自我纠正：第一版给 `rotate_chain` 加了「先删最旧」的 `remove_file`，想让测试
+咬住它 —— 造出 `.5` 才发现链尾根本由 rename 覆盖，那行是死代码。删掉它，测试也
+照样能通过，改用「链循环改空」做变异才真红。

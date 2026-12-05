@@ -42,6 +42,11 @@ pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
 /// `CreateNamedPipeW` 在首实例已存在（被他人占用）时置的错误码。
 pub const ERROR_ACCESS_DENIED: u32 = 5;
 
+/// `AdjustTokenPrivileges` 的特殊返回值：函数**返回 TRUE**，但请求的特权并没有
+/// 全部启用（token 里没有这个特权，或调用方无权启用）。只看返回值会把「没启用成功」
+/// 当成成功，错误信息里写着 `SeAssign=true` 而实际没启用。
+pub const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+
 // ---- 文件访问 ----
 pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -179,6 +184,9 @@ extern "system" {
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
 
     pub fn GetLastError() -> u32;
+    /// 必须配合 `AdjustTokenPrivileges` 使用：该函数成功时不清理 last_err，
+    /// 只有显式置 0 才能把「本次真的没问题」和「上次残留的 1300」区分开。
+    pub fn SetLastError(dwErrCode: u32);
     /// 将当前进程附加到父进程（或指定进程）的控制台。
     /// GUI 子系统程序本身无控制台，附加后 GetStdHandle 返回控制台句柄，CLI 输出可见。
     /// 失败（ERROR_ACCESS_DENIED=已有控制台 / ERROR_INVALID_HANDLE=父进程无控制台）通常可忽略。

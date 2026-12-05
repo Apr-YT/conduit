@@ -445,13 +445,37 @@ fn spawn_background_builder(mut builder: Command) -> Result<String, String> {
     Ok(id)
 }
 
+/// `AdjustTokenPrivileges` 结果的判据。
+///
+/// 这个函数有两个「成功」：真的启用成功，和「返回 TRUE 但特权没全启用」
+/// （`last_err = ERROR_NOT_ALL_ASSIGNED`）。只有前一种算成功。
+/// 抽成纯函数是为了能测——真实 token 上没法稳定构造「有权限但没这个特权」。
+fn privilege_enable_ok(ok: i32, last_err: u32) -> bool {
+    ok != 0 && last_err != winapi_raw::ERROR_NOT_ALL_ASSIGNED
+}
+
 /// 启用本进程 token 上的一个特权（已启用时是无副作用的幂等操作）。
 ///
 /// `CreateProcessAsUser` 需要 `SeAssignPrimaryTokenPrivilege`：LocalSystem 的
 /// token 里本来就有这个特权，但默认处于 disabled，不显式启用会得到 Win32 错误 5。
+///
+/// 失败时写一条 `privilege_enable_failed` 事件：这条链原本只返回 bool，调用方把它
+/// 拼进错误信息就丢了错误码，事后只能从「Access is denied」倒推是哪个特权、
+/// 卡在哪一步。降权链路本来就时好时坏，没有这条什么都查不出来。
 fn enable_privilege(name: &str) -> bool {
     use crate::winapi_raw as w;
     use std::ptr;
+
+    let fail = |stage: &str, err: u32| -> bool {
+        common::log_event(serde_json::json!({
+            "ts": common::now_str(),
+            "type": "privilege_enable_failed",
+            "priv": name,
+            "stage": stage,
+            "last_err": err,
+        }));
+        false
+    };
 
     unsafe {
         let mut token: w::HANDLE = ptr::null_mut();
@@ -462,13 +486,14 @@ fn enable_privilege(name: &str) -> bool {
         ) == 0
             || token.is_null()
         {
-            return false;
+            return fail("OpenProcessToken", w::GetLastError());
         }
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let mut luid = w::LUID::default();
         if w::LookupPrivilegeValueW(ptr::null(), wide.as_ptr(), &mut luid) == 0 {
+            let err = w::GetLastError();
             w::CloseHandle(token);
-            return false;
+            return fail("LookupPrivilegeValueW", err);
         }
         let tp = w::TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
@@ -477,6 +502,9 @@ fn enable_privilege(name: &str) -> bool {
                 Attributes: w::SE_PRIVILEGE_ENABLED,
             }],
         };
+        // 必须先清零：`AdjustTokenPrivileges` 成功时不清理 last_err，
+        // 不清零就无法把「这次真成功」和「上次残留的 1300」区分开。
+        w::SetLastError(0);
         let ok = w::AdjustTokenPrivileges(
             token,
             0,
@@ -485,8 +513,19 @@ fn enable_privilege(name: &str) -> bool {
             ptr::null_mut(),
             ptr::null_mut(),
         );
+        let err = w::GetLastError();
         w::CloseHandle(token);
-        ok != 0
+        if !privilege_enable_ok(ok, err) {
+            return fail(
+                if ok == 0 {
+                    "AdjustTokenPrivileges"
+                } else {
+                    "AdjustTokenPrivileges(not-assigned)"
+                },
+                err,
+            );
+        }
+        true
     }
 }
 
@@ -1355,8 +1394,8 @@ fn encode_script(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_cmd_meta, new_job_id, prune_jobs, run_argv, run_command, run_script_file_in,
-        truncate_utf8, writable_cwd, writable_program_dir,
+        escape_cmd_meta, new_job_id, privilege_enable_ok, prune_jobs, run_argv, run_command,
+        run_script_file_in, truncate_utf8, writable_cwd, writable_program_dir,
     };
     use std::os::windows::io::AsRawHandle;
     use std::time::Duration;
@@ -1798,6 +1837,22 @@ mod tests {
                 "System32 不得被判为可写 cwd"
             );
         }
+    }
+
+    // ================= 特权启用判据 =================
+
+    #[test]
+    fn privilege_enable_ok_rejects_not_all_assigned() {
+        use crate::winapi_raw::ERROR_NOT_ALL_ASSIGNED;
+        // 正常成功
+        assert!(privilege_enable_ok(1, 0));
+        // 返回 TRUE 但特权没真的启用 —— 这是唯一会被误判成成功的那种
+        assert!(
+            !privilege_enable_ok(1, ERROR_NOT_ALL_ASSIGNED),
+            "last_err=1300 时特权没启用，不能当成功"
+        );
+        // 直接失败
+        assert!(!privilege_enable_ok(0, 5));
     }
 
     // ================= jobs\ 修剪 =================
