@@ -454,7 +454,7 @@ fn handle_client(mut file: File) {
                 ))
                 .unwrap(),
             );
-            common::log_exec(&caller, caller_pid, "<locked>", -403);
+            common::log_exec(&caller, caller_pid, "<locked>", -403, None);
             return;
         }
     }
@@ -505,6 +505,7 @@ fn handle_client(mut file: File) {
             caller_pid,
             &format!("<auth-fail {}>", summarize_request(&req)),
             -401,
+            None,
         );
         if sid_blocked {
             let _ = protocol::write_frame(
@@ -577,7 +578,26 @@ fn handle_client(mut file: File) {
     let policy = &cfg.policy;
     let protected = protected_paths();
     let action = build_action(&req);
-    let verdict = policy.evaluate(&action, &protected);
+    let mut verdict = policy.evaluate(&action, &protected);
+
+    // ── PATH 解析门 ──
+    // 策略按程序名匹配，真正执行时按服务进程（SYSTEM）的 PATH 解析成绝对路径。
+    // 解析出的二进制若落在普通用户可写的目录里，「规则绑定的程序」与「实际跑起来的
+    // 程序」就不是同一个东西：放一个同名 exe 就能借 SYSTEM 身份执行。
+    // 故一律降级为人工确认，并把原因写进审计与确认单，而不是静默放行。
+    if matches!(verdict.decision, policy::Decision::Allow) {
+        if let policy::Action::Argv { program, .. } = &action {
+            if let Some(dir) = exec::writable_program_dir(program) {
+                verdict.decision = policy::Decision::Confirm;
+                verdict.rule_id = "gate:program-dir-writable".to_string();
+                verdict.reason = format!(
+                    "程序 `{program}` 解析到 {}，该目录对非特权用户可写，\
+                     实际执行的二进制与策略绑定的程序名无法对齐",
+                    dir.display()
+                );
+            }
+        }
+    }
 
     let op_str = action.op_kind().as_str().to_string();
     // 审计里的参数必须脱敏（命令可能带 --password=... / API Key）
@@ -598,9 +618,21 @@ fn handle_client(mut file: File) {
     }));
 
     let mut confirmed = false;
+    // 本次执行是否经过人工批准（批准者身份），供审计行使用
+    let mut approver: Option<String> = None;
     match verdict.decision {
         policy::Decision::Deny => {
-            common::log_exec(&caller, caller_pid, &format!("<denied {op_str}>"), -403);
+            // 记下被拒的**具体内容**，而不只是 op 类型。
+            // `<denied run_argv>` 只能证明「有人试过」，证明不了「试的是什么」——
+            // 后者才是入侵检测要的信号，而 events.jsonl 会按 2MB 轮转覆盖。
+            // `params` 在 603 行已过 redact，不会把明文口令写进永久审计。
+            common::log_exec(
+                &caller,
+                caller_pid,
+                &format!("<denied {op_str}> {params}"),
+                -403,
+                None,
+            );
             send_decision_err(
                 &mut file,
                 &format!(
@@ -615,18 +647,28 @@ fn handle_client(mut file: File) {
         }
         policy::Decision::Confirm => {
             // 已批准？（参数哈希匹配才认，且一次性消费）
-            if let Some(rid) = consent::take_approval(&data_dir, &action) {
+            if let Some((rid, approved_by)) = consent::take_approval(&data_dir, &action) {
                 confirmed = true;
+                // 批准者要跟着后续执行走：审计行里 `caller=` 给的是调用方，
+                // 只有这里能给出「谁批的」。批准文件在消费时已删除，这里是唯一来源。
+                approver = Some(approved_by.clone());
                 common::log_event(serde_json::json!({
                     "ts": common::now_str(),
                     "type": "confirm_consumed",
                     "run_id": run_id,
                     "rid": rid,
+                    "approved_by": approved_by,
                     "caller": caller,
                     "op": op_str,
                 }));
             } else {
                 let ttl = policy.confirm_timeout_secs();
+                // 被服务端解析门降级的请求（rule_id 以 gate: 开头），
+                // 其判定原因要带进确认单，管理员才知道自己在批准什么。
+                let gate_reason: Option<String> = verdict
+                    .rule_id
+                    .starts_with("gate:")
+                    .then(|| verdict.reason.clone());
                 match consent::create(
                     &data_dir,
                     &caller,
@@ -634,6 +676,7 @@ fn handle_client(mut file: File) {
                     &action,
                     req.target.as_deref(),
                     ttl,
+                    gate_reason.as_deref(),
                 ) {
                     Ok(pending) => {
                         let msg = format!(
@@ -646,8 +689,9 @@ fn handle_client(mut file: File) {
                         common::log_exec(
                             &caller,
                             caller_pid,
-                            &format!("<confirm {op_str}>"),
+                            &format!("<confirm {op_str}> {params}"),
                             -409,
+                            None,
                         );
                         send_decision_err(
                             &mut file,
@@ -864,12 +908,20 @@ fn handle_client(mut file: File) {
         let _ = protocol::write_frame(&mut file, &bytes);
     }
 
-    // 落盘执行日志（含决策与是否经确认）
+    // 落盘执行日志（含规则、命令本体、是否经确认、批准者）
+    //
+    // 这一行是**永久**审计（exec.log 不随事件流轮转删除），所以要自足：
+    // 只写 `<rule_id argv confirmed=true>` 无法回答「到底执行了什么」，
+    // 也无法回答「谁批准的」——前者在 events.jsonl 里但会被覆盖，后者只在这里有。
     common::log_exec(
         &caller,
         caller_pid,
-        &format!("<{} {} confirmed={confirmed}>", verdict.rule_id, op_str),
+        &format!(
+            "<{} {} confirmed={confirmed}> {params}",
+            verdict.rule_id, op_str
+        ),
         r.exit_code,
+        approver.as_deref(),
     );
 
     // 详细审计（不含令牌/密码：params 已脱敏）
@@ -2010,7 +2062,7 @@ mod tests {
 
         // 管理员批准
         let dir = e2e_data_dir();
-        consent::approve(&dir, &rid).expect("批准应成功");
+        consent::approve(&dir, &rid, "TEST\\admin").expect("批准应成功");
 
         // 第 2 次：同一条命令 → 应执行（复用 token，不重置策略）
         let req2 = serde_json::json!({
@@ -2059,7 +2111,7 @@ mod tests {
         let a = serde_json::json!({"token": token, "command": "echo AAA" }).to_string();
         let first = e2e_roundtrip("bind-a", &a);
         let rid = first.confirmation_id.clone().unwrap();
-        consent::approve(&dir, &rid).unwrap();
+        consent::approve(&dir, &rid, "TEST\\admin").unwrap();
 
         // 换一条命令：必须仍然待确认
         let b = serde_json::json!({

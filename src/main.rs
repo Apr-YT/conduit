@@ -912,9 +912,11 @@ fn do_approve(id: Option<&str>) -> Result<(), String> {
         return Err("用法: Conduit approve <请求ID>（用 Conduit pending 查看）".into());
     };
     require_admin()?;
+    let by = current_user();
     let dir = common::data_dir();
-    let r = consent::approve(&dir, id)?;
+    let r = consent::approve(&dir, id, &by)?;
     println!("[ok] 已批准请求 {}", r.id);
+    println!("  批准者: {by}");
     println!("  操作  : {}", r.op);
     println!("  参数  : {}", r.params);
     println!("  风险  : {}", r.risk);
@@ -927,10 +929,26 @@ fn do_deny(id: Option<&str>) -> Result<(), String> {
         return Err("用法: Conduit deny <请求ID>".into());
     };
     require_admin()?;
+    let by = current_user();
     let dir = common::data_dir();
-    consent::deny(&dir, id)?;
-    println!("[ok] 已拒绝请求 {id}");
+    consent::deny(&dir, id, &by)?;
+    println!("[ok] 已拒绝请求 {id}（拒绝者: {by}）");
     Ok(())
+}
+
+/// 当前 `DOMAIN\user`，作为批准/拒绝动作在审计里的主体。
+///
+/// 用 `whoami` 取：本机唯一无需额外依赖的方式，且与 `icacls` 的显示形式一致，
+/// 方便和 `pending\` 目录的 ACL 记录对照。取不到时退化为 `pid=N`，
+/// 让审计里「身份未知」与「身份缺失」能区分开。
+fn current_user() -> String {
+    std::process::Command::new("whoami")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("pid={}", std::process::id()))
 }
 
 // ============================================================

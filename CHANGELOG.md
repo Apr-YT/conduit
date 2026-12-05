@@ -17,14 +17,76 @@
   `--yes`（跳过 `yes` 确认，管道与 agent 场景用；同一分钟重复 `--write`
   判定为幂等，不再堆出多个同名标题）和 `--verify`（跑 `project.yaml` 的
   `verify` 命令，记录退出码与结果行）。
+- **构建期嵌入 `VS_VERSIONINFO`。** `build.rs` 按 `CARGO_PKG_VERSION` 生成
+  `version.rc`，与图标走同一套 `windres` / `rc.exe` 调用与降级逻辑（编译器缺失时
+  只告警、不阻断构建）。版本号因此落在签名覆盖范围内 —— 改了它签名就失效，
+  成为 `update` 判断「拒绝降级」时唯一不可伪造的输入。
+
+### Changed
+
+- **默认策略收紧：包管理器与驱动安装不再自动放行。** `winget` / `choco` / `scoop` /
+  `pnputil` 从 argv 自动允许组移入 confirm 组。这四个程序的价值就是「以 SYSTEM
+  执行第三方脚本」（MSI 的 install script、Chocolatey 的 PowerShell 包脚本）或
+  「改内核状态」（`pnputil /add-driver … /install`），放行一条就等于同时绕过
+  「不允许间接执行」与「不允许不可逆破坏」两条边界。`docs/授权策略.md` §4 原先把
+  `pnputil` 归在「只读系统信息」里，是归类遗漏 —— 同段的 `driverquery` 才是只读的。
+- **构建工具补 `arg_forbid`，堵「指向外部脚本」这一形态。** `cmake -P`、
+  `gradle -b/--build-file/-I/--init-script/--settings-file`、`mvn -f/--file/-s/--settings`、
+  `make -f/--file/--eval/-E`、`ninja -f`、`tar -I/--use-compress-program/--to-command`
+  均不再匹配自动允许规则。判据与已有的 `cargo install` / `pip install` / `npm run`
+  一致：跑**项目自身**的构建描述是正常用途，用参数指向外部脚本就是任意代码执行。
+- `consent::take_approval` 返回值从 `Option<String>` 变为 `Option<(String, String)>`
+  （请求 ID + 批准者），`consent::approve` / `consent::deny` 各增加一个 `by: &str`
+  参数。下游调用点只有 `server.rs` 与 `main.rs`，已同步。
 
 ### Fixed
+
+- **判定与执行之间补了 PATH 解析门。** 策略按程序名匹配（`program = "git"`），
+  实际执行按服务进程（SYSTEM）的**机器级** PATH 解析成绝对路径，两者之间原本没有
+  绑定：机器级 PATH 里只要有一个普通用户可写的目录，放一个同名 exe 进来，
+  `Conduit exec git status` 就会以 SYSTEM 执行攻击者的程序，而策略看到的名字确实
+  是 `git`，照样判 allow。现在 `Allow` 之后会重新解析一次，落在「非特权用户可写」
+  目录时降级为 `Confirm`（`rule_id = gate:program-dir-writable`），原因同时写进
+  `policy_decision` 审计事件和确认单的风险字段。
+  可写判据用真实 DACL 求值（`common::dir_writable_by_unprivileged`），覆盖
+  Everyone / Users / Authenticated Users / INTERACTIVE / ANONYMOUS / Guests /
+  NETWORK 七个宽泛主体**以及安装用户自己**。后者容易漏：`%LOCALAPPDATA%` 下的目录
+  ACL 里既没有 Everyone 也没有 Users，但攻击面就是那个账户本身。
+  判据抽成纯函数 `sid_is_untrusted_writer`，以便覆盖「owner 未知」「owner 是别人」
+  这类无法在真机上稳定构造的组合。
+- 修 `exec::run_as_user` 的过时注释：原文写「服务端分支已不再调用它」，但
+  `server.rs` 的 `req.as_user` 分支仍在调用。注释改为说明**为什么不能删那个分支**
+  —— 删掉后老客户端发 `as_user: true` 会落进 `else` 以 SYSTEM 执行，比降权失败危险。
 
 - 修 `set_dir_acl_strips_inherited_users_write` 的误报：旧断言对整行做
   `contains("Users") && contains("AD")`，Administrator 身份下临时路径
   `C:\Users\ADMINI~1\...` 同时命中 `Users` 与 `AD`，在实现完全正确时误报安全回归。
   改为按 icacls 的「主体:权限」段解析，只对括号组内的权限 token 判定。
   变异验证：把实现改回 `/inheritance:e` 后该测试仍 FAILED。
+- **`update` 的版本探测不再执行目标文件。** 原实现跑 `<exe> --version`、取 stdout
+  第一行最后一个词，两个问题叠在一起：更新流程只需要**看**文件，却把它**运行**了，
+  而签名只证明「由 `trusted_publishers` 中某张证书签署」，不证明「它就是 Conduit」
+  —— 白名单允许挂多张证书，`build_dirs` 命中的本地构建分支更是**完全跳过验签**；
+  同时判定被绑死在输出格式上，版本行哪天补上 commit 摘要，`split_whitespace().last()`
+  取到非数字串，三段解析共同退化成 `0.0.0.0`，于是**所有升级**都会被判成版本降级
+  而拒绝，报错还会写成「目标 0.0.0.0」。现在改读 PE 资源的 `VS_FIXEDFILEINFO`
+  （`service::pe_file_version`），比较四段数值；读不到就是 `None` 并跳过检查
+  （与旧行为一致），不再存在「解析成 0.0.0.0」这个中间态。
+  实现过程中被自己的测试抓到一次真错误：`VS_FIXEDFILEINFO` 的 `[1]` 是
+  `dwStrucVersion`（恒为 0x00010000），不是文件版本，误读会把 `1.5.0` 解析成
+  `1.0.1.5`。变异验证：把偏移退回 `add(1)/add(2)` 后该测试 FAILED。
+- **审计补上「谁批准」与「拒绝了什么」。** `exec.log` 的执行行原先只有
+  `<rule_id argv confirmed=true>`：没有命令本体，也没有批准者。而批准文件
+  （`pending\{id}.approved`）在 `take_approval` 消费时即被删除，`events.jsonl`
+  又会按 2MB 轮转覆盖 —— 事后要回答「这条 SYSTEM 命令是谁批准的、攻击者到底试了
+  什么」，两处都没有答案。现在 `consent::approve` / `deny` 接收批准者并落
+  `consent_approved` / `consent_denied` 事件（含 `request_hash`、`op`、脱敏后的
+  `params`、`requested_by`）；`.approved` 内容从裸 hash 升级为 JSON
+  （`hash` / `by` / `at`），`parse_approval` 兼容旧格式，升级前已躺着的批准不会
+  失效；`log_exec` 增加 `approved_by` 字段（插在 `cmd=` 之前，保持「cmd 是最后一段」
+  这个既有解析约定）；Deny 与 Confirm 分支的审计行补上脱敏后的 `params`。
+  变异验证：让 `parse_approval` 丢掉 `by` 后 `approve_then_replay_is_allowed_once`
+  FAILED。
 
 
 ## [1.5.0] - 2026-12-01

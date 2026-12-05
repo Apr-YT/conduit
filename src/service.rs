@@ -500,37 +500,73 @@ fn is_valid_pe(path: &std::path::Path) -> bool {
     pe_machine(path) == Some(expected_machine())
 }
 
-/// 探测二进制自报的版本（`<exe> --version` → 取最后一段版本号）。
+/// 从 PE 的 `VS_VERSIONINFO` 资源读 `FileVersion`（`VS_FIXEDFILEINFO` 的四段数值）。
 ///
-/// 仅在**签名验证通过之后**调用：此时该文件已被确认由可信发布者签名，
-/// 执行它取版本不会引入新的信任假设。
-fn probe_version(exe: &std::path::Path) -> Option<String> {
-    let out = std::process::Command::new(exe).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
+/// 为什么不用 `<exe> --version`：
+///   1. 那要**执行**目标文件。签名只证明「由 `trusted_publishers` 中某张证书签署」，
+///      不证明「它就是 Conduit」—— 白名单允许挂多张证书，任何一张签过的任意程序都会
+///      被跑一次。更关键的是 `build_dirs` 命中的本地构建分支**完全跳过验签**，
+///      执行它等于把「更新文件」变成「运行一个来路未验的程序」。
+///   2. 读 stdout 把判定绑死在输出格式上：版本行哪天补上 commit 摘要，
+///      `split_whitespace().last()` 就取到非数字串，解析退化为 `0.0.0.0`，
+///      于是**所有升级**都被判成「版本降级」而拒绝。
+///
+/// 资源里的数值在构建期写入、落在签名覆盖范围内，改了签名即失效，不可伪造。
+fn pe_file_version(path: &std::path::Path) -> Option<(u16, u16, u16, u16)> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY:
+    // - `wide` 以 NUL 结尾，生命周期覆盖全部调用；
+    // - `buf` 由 `size` 精确分配，`GetFileVersionInfoW` 只写 `size` 字节；
+    // - `VerQueryValueW` 返回的指针指向 `buf` 内部，读取范围由返回的 `len` 约束；
+    // - 所有读取用 `read_unaligned`，不假设资源块对齐。
+    unsafe {
+        let mut handle = 0u32;
+        let size = winapi_raw::GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle);
+        if size == 0 {
+            return None; // 无版本资源（旧构建 / 非 Windows 产物）
+        }
+        let mut buf = vec![0u8; size as usize];
+        if winapi_raw::GetFileVersionInfoW(wide.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        // 根块：单个反斜杠
+        let root: [u16; 2] = [u16::from(b'\\'), 0];
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if winapi_raw::VerQueryValueW(buf.as_ptr().cast(), root.as_ptr(), &mut ptr, &mut len) == 0 {
+            return None;
+        }
+        // VS_FIXEDFILEINFO 共 13 个 DWORD（52 字节）：
+        //   [0] dwSignature  [1] dwStrucVersion  [2] dwFileVersionMS  [3] dwFileVersionLS  ...
+        // 注意 [1] 是**结构版本**（0x00010000），不是文件版本；误读它会把 1.5.0 解析成 1.0.x。
+        if ptr.is_null() || (len as usize) < 52 {
+            return None;
+        }
+        let d = ptr.cast::<u32>();
+        if d.read_unaligned() != 0xFEEF_04BD {
+            return None; // 签名常量不符，不是版本块
+        }
+        let ms = d.add(2).read_unaligned();
+        let ls = d.add(3).read_unaligned();
+        Some((
+            (ms >> 16) as u16,
+            (ms & 0xFFFF) as u16,
+            (ls >> 16) as u16,
+            (ls & 0xFFFF) as u16,
+        ))
     }
-    let s = String::from_utf8_lossy(&out.stdout);
-    s.lines()
-        .next()?
-        .split_whitespace()
-        .last()
-        .map(|v| v.trim().to_string())
 }
 
-/// 版本号 → 可比较元组（缺失段按 0）
-fn version_tuple(v: &str) -> (u64, u64, u64) {
-    let mut it = v.split('.').map(|p| {
-        p.chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse::<u64>()
-            .unwrap_or(0)
-    });
-    (
-        it.next().unwrap_or(0),
-        it.next().unwrap_or(0),
-        it.next().unwrap_or(0),
-    )
+/// 四段版本的可读形式（诊断信息用；比较直接用元组的 `Ord`）
+fn fmt_version(v: (u16, u16, u16, u16)) -> String {
+    format!("{}.{}.{}.{}", v.0, v.1, v.2, v.3)
 }
 
 /// 轮询等待服务进入 Running（秒）
@@ -725,20 +761,29 @@ pub fn update_self(new_exe: &std::path::Path) -> Result<(), Box<dyn std::error::
     println!("  目标路径: {}", deploy_exe.display());
 
     // ── 3. 版本比对（拒绝降级）──
-    let new_ver = probe_version(new_exe);
+    //
+    // 读 PE 资源，不执行目标文件：更新流程只需要看文件，不需要运行它；
+    // 且资源数值被签名覆盖，比自报的 stdout 可信。
+    let new_ver = pe_file_version(new_exe);
     let cur_exe = std::env::current_exe()?;
-    let cur_ver = probe_version(&cur_exe);
-    if let (Some(n), Some(c)) = (&new_ver, &cur_ver) {
-        println!("  版本: {c} → {n}");
-        if version_tuple(n) < version_tuple(c) {
-            return Err(format!(
-                "拒绝版本降级：当前 {c}，目标 {n}。\n\
-                 如需回滚，请在离线环境手动替换 .old 并重启服务。"
-            )
-            .into());
+    let cur_ver = pe_file_version(&cur_exe);
+    match (new_ver, cur_ver) {
+        (Some(n), Some(c)) => {
+            println!("  版本: {} → {}", fmt_version(c), fmt_version(n));
+            if n < c {
+                return Err(format!(
+                    "拒绝版本降级：当前 {}，目标 {}。\n\
+                     如需回滚，请在离线环境手动替换 .old 并重启服务。",
+                    fmt_version(c),
+                    fmt_version(n)
+                )
+                .into());
+            }
         }
-    } else {
-        println!("  [warn] 无法探测版本（跳过降级检查，签名已验证）");
+        (None, _) => println!("  [warn] 目标二进制无版本资源（跳过降级检查；签名与架构已验证）"),
+        (_, None) => {
+            println!("  [warn] 当前二进制无版本资源（本机为不含版本资源的旧构建，跳过降级检查）")
+        }
     }
 
     // ── 4. 停服务（轮询等待，最多 ~15s）──
@@ -933,7 +978,7 @@ fn service_run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{expected_machine, is_valid_pe, pe_machine, version_tuple};
+    use super::{expected_machine, is_valid_pe, pe_file_version, pe_machine};
 
     #[test]
     fn pe_machine_reads_current_exe() {
@@ -966,12 +1011,41 @@ echo not a pe
         let _ = std::fs::remove_file(&p);
     }
 
+    /// 版本必须从资源读出、且等于 `CARGO_PKG_VERSION`。
+    ///
+    /// 这条同时是「build.rs 真的把 VS_VERSIONINFO 链进去了」的回归断言：
+    /// 若 build.rs 退回只链 `-bins`（测试不带资源）或干脆没生成，本测试会拿到 None。
     #[test]
-    fn version_tuple_parses_and_orders() {
-        assert_eq!(version_tuple("1.0.0"), (1, 0, 0));
-        assert_eq!(version_tuple("1.2"), (1, 2, 0));
-        assert_eq!(version_tuple("2.0.0-beta"), (2, 0, 0));
-        assert!(version_tuple("1.10.0") > version_tuple("1.9.9"));
-        assert!(version_tuple("1.0.0") == version_tuple("1.0.0"));
+    fn pe_file_version_reads_this_exe() {
+        let exe = std::env::current_exe().expect("取当前 exe 失败");
+        let got = pe_file_version(&exe)
+            .expect("测试二进制应带 VS_VERSIONINFO：build.rs 生成的 version.rc 必须链进当前目标");
+
+        let want = env!("CARGO_PKG_VERSION");
+        let core = want.split(['-', '+']).next().unwrap_or(want);
+        let mut it = core.split('.');
+        let a: u16 = it.next().and_then(|s| s.parse().ok()).expect("包版本主段");
+        let b: u16 = it.next().and_then(|s| s.parse().ok()).expect("包版本次段");
+        let c: u16 = it.next().and_then(|s| s.parse().ok()).expect("包版本修订段");
+
+        assert_eq!(
+            (got.0, got.1, got.2),
+            (a, b, c),
+            "资源里的 FileVersion 必须等于包版本 {want}（实际读到 {}.{}.{}.{}）",
+            got.0,
+            got.1,
+            got.2,
+            got.3
+        );
+        assert_eq!(got.3, 0, "构建期固定写 0，不参与比较");
+    }
+
+    /// 无版本资源的文件必须返回 `None`，让调用方走「跳过降级检查」而不是误判成 0.0.0.0。
+    #[test]
+    fn pe_file_version_none_when_resource_missing() {
+        let p = std::env::temp_dir().join(format!("CONDUIT-nover-{}", std::process::id()));
+        std::fs::write(&p, b"MZ this is not a real pe image").unwrap();
+        assert_eq!(pe_file_version(&p), None);
+        let _ = std::fs::remove_file(&p);
     }
 }

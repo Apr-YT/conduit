@@ -1623,11 +1623,11 @@ impl PolicyFile {
             ("dotnet", &["run"], ".NET CLI（禁即时运行项目）"),
             ("java", &[], "JVM"),
             ("javac", &[], "Java 编译器"),
-            ("mvn", &[], "Maven"),
-            ("gradle", &[], "Gradle"),
-            ("cmake", &[], "CMake"),
-            ("ninja", &[], "Ninja"),
-            ("make", &[], "make"),
+            ("mvn", &["-f", "--file", "-s", "--settings", "-gs", "--global-settings"], "Maven（禁指向外部 POM / settings，那是任意插件加载）"),
+            ("gradle", &["-b", "--build-file", "-I", "--init-script", "--settings-file"], "Gradle（禁指向外部构建脚本，Groovy 即任意代码）"),
+            ("cmake", &["-P"], "CMake（禁 -P 脚本模式，execute_process 即任意命令）"),
+            ("ninja", &["-f"], "Ninja（禁指定外部构建文件）"),
+            ("make", &["-f", "--file", "--eval", "-E"], "make（禁指定外部 Makefile 与内联求值）"),
             ("msbuild", &[], "MSBuild"),
             ("cl", &[], "MSVC 编译器"),
             ("link", &[], "MSVC 链接器"),
@@ -1643,13 +1643,12 @@ impl PolicyFile {
             ("r2", &[], "radare2"),
             ("rabin2", &[], "radare2 信息提取"),
             ("7z", &[], "7-Zip 压缩/解压"),
-            ("tar", &[], "tar 归档"),
+            ("tar", &["-I", "--use-compress-program", "--to-command"], "tar 归档（禁外部压缩/解包程序，那会执行任意二进制）"),
             ("ffmpeg", &[], "音视频转换"),
             ("magick", &[], "ImageMagick"),
-            // 包管理器：安装软件属任务书明确要求的高自主性场景
-            ("winget", &[], "Windows 包管理器"),
-            ("choco", &[], "Chocolatey"),
-            ("scoop", &[], "Scoop"),
+            // 包管理器与驱动安装不在此列：它们会以 SYSTEM 执行包内脚本或改内核状态，
+            // 见下方 confirm 组。放行一条 `winget install` 就等于放行任意 MSI 的
+            // install script，这与「不允许间接执行」的边界直接冲突。
             // 只读系统信息工具
             ("systeminfo", &[], "系统信息"),
             ("ipconfig", &[], "网络配置查询"),
@@ -1658,7 +1657,6 @@ impl PolicyFile {
             ("tasklist", &[], "进程列表"),
             ("netstat", &[], "网络连接"),
             ("driverquery", &[], "驱动列表"),
-            ("pnputil", &[], "驱动包管理"),
             ("powercfg", &[], "电源配置查询"),
             ("where", &[], "查找程序位置"),
         ];
@@ -1689,6 +1687,12 @@ impl PolicyFile {
             ("confirm-icacls", "icacls", "修改文件 ACL：需确认"),
             ("confirm-bcdedit", "bcdedit", "引导配置：需确认"),
             ("confirm-diskpart", "diskpart", "磁盘管理：需确认"),
+            // 包管理器与驱动安装：能力本身就是「以 SYSTEM 跑第三方脚本」，
+            // 没有可安全放行的子命令，故整程序归入确认，不靠 arg_forbid 逐条枚举。
+            ("confirm-winget", "winget", "包装机会执行包内 install script（SYSTEM 身份）：需确认"),
+            ("confirm-choco", "choco", "Chocolatey 包脚本是 PowerShell，以 SYSTEM 执行：需确认"),
+            ("confirm-scoop", "scoop", "scoop 安装脚本以 SYSTEM 执行：需确认"),
+            ("confirm-pnputil", "pnputil", "驱动安装/删除改内核状态且不可逆：需确认"),
         ] {
             rules.push(Rule {
                 id: id.to_string(),
@@ -1969,6 +1973,60 @@ mod tests {
                 v.decision,
                 Decision::Allow,
                 "{prog} 应自动允许，实际 {:?} ({})",
+                v.decision,
+                v.rule_id
+            );
+        }
+    }
+
+    #[test]
+    fn package_managers_and_driver_install_require_confirmation() {
+        // 这四个程序的价值就是「以 SYSTEM 跑第三方脚本」或「改内核状态」，
+        // 默认放行等于同时绕过「不允许间接执行」与「不允许不可逆破坏」。
+        let p = policy();
+        for prog in ["winget", "choco", "scoop", "pnputil"] {
+            let v = eval_argv(&p, prog, &["install", "x"]);
+            assert_eq!(
+                v.decision,
+                Decision::Confirm,
+                "{prog} 必须默认进入人工确认，实际 {:?} ({})",
+                v.decision,
+                v.rule_id
+            );
+        }
+    }
+
+    #[test]
+    fn build_tools_reject_external_script_flags() {
+        // 跑「项目自己的构建描述」是正常用途；用参数指向外部脚本就是任意代码执行。
+        let p = policy();
+        for (prog, args) in [
+            ("cmake", vec!["-P", "evil.cmake"]),
+            ("gradle", vec!["-b", "evil.gradle", "build"]),
+            ("mvn", vec!["-f", "evil-pom.xml", "package"]),
+            ("make", vec!["-f", "evil.mk"]),
+            ("ninja", vec!["-f", "evil.ninja"]),
+            ("tar", vec!["-I", "calc.exe", "-cf", "x.tar", "y"]),
+        ] {
+            let v = eval_argv(&p, prog, &args);
+            assert_ne!(
+                v.decision,
+                Decision::Allow,
+                "{prog} {args:?} 指向外部脚本，不得自动允许（rule={}）",
+                v.rule_id
+            );
+        }
+        // 正常调用不受影响
+        for (prog, args) in [
+            ("cmake", vec!["-B", "build"]),
+            ("gradle", vec!["build"]),
+            ("tar", vec!["-xf", "a.tar"]),
+        ] {
+            let v = eval_argv(&p, prog, &args);
+            assert_eq!(
+                v.decision,
+                Decision::Allow,
+                "{prog} 的正常调用应自动允许，实际 {:?} ({})",
                 v.decision,
                 v.rule_id
             );

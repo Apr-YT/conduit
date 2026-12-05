@@ -100,8 +100,14 @@ pub fn data_dir() -> PathBuf {
 
 /// 令牌路径：`<data>/secrets/token.txt`
 ///
-/// 为什么单独放 `secrets\`：令牌等同 SYSTEM 凭据。与日志/状态分开后，
-/// 才能对秘密目录单独收紧 ACL，而不必为了"能看日志"而放宽秘密的可见范围。
+/// 为什么单独放 `secrets\`：令牌等同 SYSTEM 凭据。与日志/状态分目录，
+/// 让「谁该读什么」在路径上一目了然，也给以后按目录做差异化策略留了位置。
+///
+/// ⚠ 但 `secrets\` 的 DACL **不能**比 `logs\` 更严，这不是漏配：
+/// 读令牌的是客户端进程（`Conduit exec` 启动时读它、再拿去连管道），
+/// 而客户端跑在**安装用户**上下文。删掉安装用户那条只读 ACE，客户端就拿不到令牌，
+/// 中继直接不可用。要真正收窄，只能改令牌分发方式（例如管道侧按 caller SID
+/// 一次性换取，不再落地静态令牌），而不是从 DACL 上抹一条 ACE。
 pub fn token_path() -> PathBuf {
     crate::config::Paths::resolve()
         .secrets()
@@ -838,6 +844,133 @@ pub fn verify_dir_acl(dir: &std::path::Path) -> Result<(), AclError> {
     }
 }
 
+/// 某条允许 ACE 的 SID 是否代表「不可信但能写」的主体。
+///
+/// 两类：宽泛主体（Everyone / Users / Authenticated Users …），以及**安装用户自己**。
+/// 后一类容易漏：攻击面不是抽象的「普通用户」，就是跑 Agent 的那个账户，
+/// 它对自己 `%LOCALAPPDATA%` 下的目录天然有写权限，而那里的 ACL 里
+/// 既没有 Everyone 也没有 Users。
+///
+/// 抽成纯函数是为了可测：「当前用户是否恰好是安装用户」取决于跑测试的账户，
+/// 无法稳定构造，只能在逻辑层把三种组合铺开断言。
+fn sid_is_untrusted_writer(sid: &str, owner_sid: Option<&str>) -> bool {
+    if dangerous_write_sid(sid).is_some() {
+        return true;
+    }
+    matches!(owner_sid, Some(owner) if owner == sid)
+}
+
+/// 目录是否对「非特权本地用户」可写。
+///
+/// 与 [`verify_dir_acl`] 目的相反：那个函数校验受保护目录是否足够封闭，
+/// 这个函数回答「普通用户能不能往这个目录里放文件」，用于在程序名被解析成
+/// 绝对路径之后，判断它落脚的目录是否可信。
+///
+/// 判据与 `verify_dir_acl` 共用：同样的 `WRITE_BITS`、同样的
+/// `dangerous_write_sid` 七个宽泛主体、同样只看 SID 不看账户名。
+///
+/// 遍历骨架与 `verify_dir_acl` 同构但没有抽公共函数：两处需要累积的状态不同
+/// （这里只要一个 bool，那边要收集问题清单并追踪继承 ACE），共用回调还要处理
+/// 「SID 解析失败算不算问题」这类分支，抽象成本高于重复成本。
+///
+/// 任何一步无法判定（打开安全描述符失败、DACL 为 NULL、ACL 信息读不到）都返回
+/// `true`：**无法证明干净就按可写处理**，让调用方降级到人工确认，而不是默认放行。
+pub fn dir_writable_by_unprivileged(dir: &std::path::Path) -> bool {
+    use core::ffi::c_void;
+    use winapi_raw as w;
+
+    let wide = to_wide(dir.to_string_lossy().as_ref());
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let rc = unsafe {
+        w::GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            w::SE_FILE_OBJECT,
+            w::DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+
+    struct SdGuard(*mut c_void);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    winapi_raw::LocalFree(self.0);
+                }
+            }
+        }
+    }
+    let _guard = SdGuard(sd);
+
+    if rc != 0 || sd.is_null() {
+        return true;
+    }
+    if dacl.is_null() {
+        // NULL DACL = 所有人完全控制
+        return true;
+    }
+
+    let mut info = w::ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    let ok = unsafe {
+        w::GetAclInformation(
+            dacl,
+            &mut info as *mut _ as *mut c_void,
+            std::mem::size_of::<w::ACL_SIZE_INFORMATION>() as u32,
+            w::ACL_SIZE_INFORMATION_CLASS,
+        )
+    };
+    if ok == 0 {
+        return true;
+    }
+
+    // 安装用户自己的 SID 也算「可写」：攻击面不是抽象的「普通用户」，
+    // 就是那个跑 Agent 的账户。它对自己 %LOCALAPPDATA% 下的目录天然有写权限，
+    // 若只查 Everyone/Users 这类宽泛主体，会漏掉这一整类路径。
+    //
+    // `granted_user_sid()` 优先读 install 阶段落盘的 sid.txt，正常不产生子进程；
+    // 只有文件缺失时才回退到 whoami。
+    let owner_sid = granted_user_sid();
+
+    for i in 0..info.AceCount {
+        let mut ace: *mut c_void = std::ptr::null_mut();
+        if unsafe { w::GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
+            continue;
+        }
+        let p = ace as *const u8;
+        let ace_type = unsafe { *p };
+        let ace_size = unsafe { *(p.add(2) as *const u16) } as usize;
+        if ace_size < 8 {
+            continue;
+        }
+        // 只有「允许」ACE 才给权限；deny ACE 只会收紧，不构成可写
+        if ace_type != w::ACCESS_ALLOWED_ACE_TYPE {
+            continue;
+        }
+        let mask = unsafe { *(p.add(4) as *const u32) };
+        if mask & WRITE_BITS == 0 {
+            continue;
+        }
+        let Some(sid) = sid_to_string(unsafe { p.add(8) } as *const c_void) else {
+            // 解析不出的 SID：`verify_dir_acl` 会把它当问题报出来，
+            // 这里不据此断言可写——否则一个畸形 ACE 就能让所有程序走确认。
+            continue;
+        };
+        if sid_is_untrusted_writer(&sid, owner_sid.as_deref()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// PSID → 字符串 SID（"S-1-5-..."）
 fn sid_to_string(psid: *const core::ffi::c_void) -> Option<String> {
     if psid.is_null() {
@@ -1190,23 +1323,46 @@ pub fn now_str() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// 追加一行执行日志：时间 | 调用者(domain\user) | 客户端PID | 命令 | 退出码
+/// 追加一行执行日志：时间 | 调用者(domain\user) | 客户端PID | 退出码 | [批准者] | 命令
 /// 调用者身份来自管道对端进程（GetNamedPipeClientProcessId 审计），非服务自身环境变量。
 /// 超 2MB 自动轮转（改名 .1，避免无限增长）。优先走常驻缓冲句柄（无逐次 Open+Append 开销），
 /// 句柄不可用时回退旧逻辑逐次写。
-pub fn log_exec(caller: &str, pid: u32, command: &str, exit_code: i32) {
+///
+/// `approved_by` 只在「策略判 confirm、且确实被人工批准后执行」时非空。
+/// 这一项必须落在**审计文件**里，而不是只进会轮转覆盖的 `events.jsonl`：
+/// 事后要回答「这条以 SYSTEM 执行的命令是谁批准的」，`caller=` 只能给出调用方，
+/// 给不出批准方；批准文件在消费时就被删了，没有第二处可查。
+pub fn log_exec(
+    caller: &str,
+    pid: u32,
+    command: &str,
+    exit_code: i32,
+    approved_by: Option<&str>,
+) {
     /* 命令文本是不可信输入：鉴权失败的请求也会走到这里记一条，
      * 客户端只要在 command 里塞 "\n[2026-01-01 ...] caller=SYSTEM exit=0 cmd=..."，
      * 就能在自己的日志行之后伪造出任意一整行审计记录。落盘前把控制字符转义掉。 */
     let escaped = escape_log_inline(command);
-    let line = format!(
-        "[{}] caller={} pid={} exit={} cmd={}\n",
-        now_str(),
-        escape_log_inline(caller),
-        pid,
-        exit_code,
-        escaped
-    );
+    // `approved_by` 插在 `cmd=` 之前，保持「cmd 是最后一段」这个既有解析约定不变。
+    let line = match approved_by {
+        Some(who) => format!(
+            "[{}] caller={} pid={} exit={} approved_by={} cmd={}\n",
+            now_str(),
+            escape_log_inline(caller),
+            pid,
+            exit_code,
+            escape_log_inline(who),
+            escaped
+        ),
+        None => format!(
+            "[{}] caller={} pid={} exit={} cmd={}\n",
+            now_str(),
+            escape_log_inline(caller),
+            pid,
+            exit_code,
+            escaped
+        ),
+    };
     if let Some(lg) = logger() {
         if let Ok(mut w) = lg.exec.lock() {
             w.write_line(line.as_bytes());
@@ -1810,5 +1966,85 @@ mod tests {
             None => std::env::remove_var("CONDUIT_DATA_DIR"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sid_is_untrusted_writer_covers_owner_and_broad_sids() {
+        let owner = "S-1-5-21-1-2-3-1001";
+        // 宽泛主体：不论谁是安装用户都算不可信写者
+        for sid in [
+            "S-1-1-0",
+            "S-1-5-32-545",
+            "S-1-5-11",
+            "S-1-5-4",
+            "S-1-5-7",
+            "S-1-5-32-546",
+            "S-1-5-2",
+        ] {
+            assert!(
+                sid_is_untrusted_writer(sid, None),
+                "{sid} 是宽泛主体，必须算不可信写者"
+            );
+            assert!(sid_is_untrusted_writer(sid, Some(owner)));
+        }
+        // 安装用户自己
+        assert!(
+            sid_is_untrusted_writer(owner, Some(owner)),
+            "安装用户自己的 ACE 必须算不可信写者（%LOCALAPPDATA% 就是这类）"
+        );
+        // 不该算的：SYSTEM、Administrators、以及别的普通用户
+        assert!(!sid_is_untrusted_writer("S-1-5-18", Some(owner)), "SYSTEM");
+        assert!(
+            !sid_is_untrusted_writer("S-1-5-32-544", Some(owner)),
+            "Administrators 组在 UAC 过滤下无实效，不算"
+        );
+        assert!(
+            !sid_is_untrusted_writer("S-1-5-21-1-2-3-1002", Some(owner)),
+            "别人的 SID 既不是宽泛主体也不是安装用户"
+        );
+        // owner 未知时不能把任意 SID 当成安装用户
+        assert!(!sid_is_untrusted_writer(owner, None));
+    }
+
+    #[test]
+    fn dir_writable_by_unprivileged_detects_broad_write_ace() {
+        let d = std::env::temp_dir().join(format!("CONDUIT-wr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("建临时目录失败");
+        let g = Command::new("icacls")
+            .arg(d.to_string_lossy().to_string())
+            .arg("/grant")
+            .arg("*S-1-5-32-545:(OI)(CI)W")
+            .output()
+            .expect("icacls 执行失败");
+        // 前提不成立就判失败，避免「前提没了还假装通过」
+        assert!(g.status.success(), "构造前提失败：无法授予 Users 写权限");
+        assert!(
+            dir_writable_by_unprivileged(&d),
+            "Users 持有写权限的目录必须判为可写"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dir_writable_by_unprivileged_accepts_system32() {
+        // System32 只有 SYSTEM / Administrators / TrustedInstaller 可写，
+        // 安装用户不在其中 → 必须判为不可写，否则所有系统工具都要走确认。
+        let sys = std::path::Path::new("C:\\Windows\\System32");
+        if !sys.is_dir() {
+            return;
+        }
+        assert!(
+            !dir_writable_by_unprivileged(sys),
+            "System32 不得判为可写，否则一切系统工具都被降级"
+        );
+    }
+
+    #[test]
+    fn dir_writable_by_unprivileged_true_on_missing_dir() {
+        // 无法判定时必须返回 true（fail closed 的镜像：证明不了干净就降级）
+        let missing = std::env::temp_dir().join("CONDUIT-does-not-exist-9f3a");
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(dir_writable_by_unprivileged(&missing));
     }
 }

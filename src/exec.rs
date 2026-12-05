@@ -140,6 +140,29 @@ pub fn resolve_program(program: &str) -> Result<std::path::PathBuf, String> {
     ))
 }
 
+/// 解析程序名，并回答「它实际落脚的目录是否对非特权用户可写」。
+///
+/// 策略按**程序名**匹配（`program = "git"`），真正执行的却是 [`resolve_program`]
+/// 按服务进程 PATH 解析出的绝对路径，两者之间没有绑定：
+///
+/// - 服务进程是 SYSTEM，读的是**机器级** PATH，不是发起请求那个用户会话的 PATH；
+/// - 机器级 PATH 中只要有一个普通用户可写的目录（弱 ACL 的第三方 bin、
+///   装到 `C:\Tools` 的一批工具），放一个同名 exe 进去，
+///   `Conduit exec git status` 就会以 SYSTEM 执行攻击者的程序 ——
+///   而策略看到的名字确实是 `git`，照样判 allow。
+///
+/// 返回 `Some(目录)` 表示该目录可写，调用方应据此**降级**判定（而不是继续放行）。
+/// 解析失败返回 `None`：程序不存在这件事交给执行阶段报错，不在判定阶段替它下结论。
+pub fn writable_program_dir(program: &str) -> Option<std::path::PathBuf> {
+    let exe = resolve_program(program).ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    if crate::common::dir_writable_by_unprivileged(&dir) {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
 /// **结构化执行**：程序 + 参数数组，不经 `cmd.exe`。
 ///
 /// `cwd` 必须由调用方先经策略校验；此处只校验它存在且是目录。
@@ -312,15 +335,17 @@ fn enable_privilege(name: &str) -> bool {
 
 /// 以调用方（发起请求的普通用户）身份执行一条命令。
 ///
-/// **已弃用于实际路径**：`exec --as-user` 现在由客户端在本地直接执行
-/// （见 `main::run_as_user_local`）。原因见下：
+/// **正常路径已不经过这里**：`exec --as-user` 由客户端在本地直接执行
+/// （见 `main::run_as_user_local`）。中继是 SYSTEM，要"降"到用户身份必须复制
+/// 调用方 token 再 `CreateProcessAsUser`，这条链在 token 授权不足时会以
+/// ACCESS_DENIED(5) 失败，失败条件还取决于发起请求的进程（DACL 裁剪程度不同），
+/// 实测表现为时好时坏，错误码也没有更细的线索。客户端本来就是这个用户，
+/// 本地直跑既准确又稳定。
 ///
-/// 中继是 SYSTEM，要"降"到用户身份必须复制调用方 token 再 `CreateProcessAsUser`，
-/// 这条链在 token 授权不足时会以 ACCESS_DENIED(5) 失败，而失败条件取决于发起请求
-/// 的进程（DACL 裁剪程度不同），实测表现为时好时坏，错误码也没有更细的线索。
-/// 客户端本来就是这个用户，本地直跑既准确又稳定。
-///
-/// 保留此实现作为「服务端必须代为执行」场景的参考，但服务端分支已不再调用它。
+/// 但服务端的 `req.as_user` 分支**仍在调用它**（见 `server.rs` 执行段）。
+/// 这是刻意的，不要因为"注释说不用了"就删掉那个分支：
+/// 老客户端发 `as_user: true` 时，分支一旦消失，请求会落进 `else` 以 SYSTEM 执行，
+/// 比降权失败危险得多。宁可返回一次 ACCESS_DENIED，也不要静默升权。
 #[allow(dead_code)]
 pub fn run_as_user(
     caller_pid: u32,
@@ -1166,7 +1191,10 @@ fn encode_script(s: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_cmd_meta, run_argv, run_command, run_script_file_in, truncate_utf8};
+    use super::{
+        escape_cmd_meta, run_argv, run_command, run_script_file_in, truncate_utf8,
+        writable_program_dir,
+    };
     use std::os::windows::io::AsRawHandle;
 
     // ---------- 输出编码（UTF-16 / GBK / UTF-8）----------
@@ -1507,5 +1535,43 @@ mod tests {
     fn unterminated_quote_treats_rest_as_quoted() {
         // 未闭合引号：其后内容视为引号内，& 不转义
         assert_eq!(escape_cmd_meta("echo \"a&b"), "echo \"a&b");
+    }
+
+    #[test]
+    fn writable_program_dir_flags_exe_in_user_writable_dir() {
+        // 用绝对路径喂给 resolve_program（含分隔符时不走 PATH 搜索），
+        // 避免为了造用例去改进程级 PATH 而干扰并行测试。
+        let dir = std::env::temp_dir().join(format!("CONDUIT-pdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录失败");
+        let exe = dir.join("fake-tool.exe");
+        std::fs::write(&exe, b"MZ").expect("写占位文件失败");
+
+        let hit = writable_program_dir(exe.to_string_lossy().as_ref());
+        assert!(
+            hit.is_some(),
+            "用户可写目录里的程序必须被标记（否则同名替换可借 SYSTEM 执行）"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writable_program_dir_passes_system_binary() {
+        // 反例：系统目录里的程序不该被标记，否则所有系统工具都要走确认
+        let exe = std::path::Path::new("C:\\Windows\\System32\\whoami.exe");
+        if !exe.is_file() {
+            return;
+        }
+        assert!(
+            writable_program_dir(exe.to_string_lossy().as_ref()).is_none(),
+            "System32 下的程序不得判为可写目录"
+        );
+    }
+
+    #[test]
+    fn writable_program_dir_none_for_missing_program() {
+        // 解析失败交给执行阶段报错，判定阶段不下结论
+        assert!(writable_program_dir("CONDUIT-no-such-program-9f3a").is_none());
     }
 }

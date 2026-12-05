@@ -113,6 +113,7 @@ pub fn create(
     action: &Action<'_>,
     target: Option<&str>,
     ttl_secs: u64,
+    gate_reason: Option<&str>,
 ) -> Result<PendingRequest, String> {
     let pd = pending_dir(dir);
     std::fs::create_dir_all(&pd).map_err(|e| format!("创建 pending 目录失败: {e}"))?;
@@ -138,7 +139,13 @@ pub fn create(
         // 且安装用户对该目录可读。明文口令（-pSecret / URL 内嵌凭据）不该出现在这里。
         params: crate::common::redact(&action.describe()),
         request_hash: hash,
-        risk: risk_note(action),
+        // gate_reason：策略本来判了 allow、但被服务端的解析门降级的情况
+        // （典型是程序目录对普通用户可写）。这类原因必须出现在确认单里，
+        // 否则批准的人只看得到「git status」，看不到「那个 git 可能是被替换过的」。
+        risk: match gate_reason {
+            Some(r) => format!("{}\n  触发门禁：{r}", risk_note(action)),
+            None => risk_note(action),
+        },
     };
 
     let path = pd.join(format!("{id}.req.json"));
@@ -215,7 +222,7 @@ fn claim_and_delete(path: &Path) -> bool {
 /// **为什么不用「先查找、再删除」**（AR-U5）：那样两个并发请求都能查到同一份
 /// `.approved`，然后各自删一次、各自返回成功 —— 一份批准被消费两次，等于
 /// 一次人工确认放行了两次操作。抢占细节见 [`claim_and_delete`]。
-pub fn take_approval(dir: &Path, action: &Action<'_>) -> Option<String> {
+pub fn take_approval(dir: &Path, action: &Action<'_>) -> Option<(String, String)> {
     let hash = request_hash_for(action);
     let pd = pending_dir(dir);
     let rd = std::fs::read_dir(&pd).ok()?;
@@ -229,7 +236,8 @@ pub fn take_approval(dir: &Path, action: &Action<'_>) -> Option<String> {
         let Ok(content) = std::fs::read_to_string(&appr_path) else {
             continue;
         };
-        if content.trim() != hash {
+        let (content_hash, approver) = parse_approval(&content);
+        if content_hash != hash {
             continue;
         }
         // 对应的请求必须存在且未过期（防止残留批准被复用）
@@ -248,7 +256,7 @@ pub fn take_approval(dir: &Path, action: &Action<'_>) -> Option<String> {
         // 已抢到：把请求与拒绝标记一并清掉（尽力而为）
         let _ = std::fs::remove_file(pd.join(format!("{rid}.req.json")));
         let _ = std::fs::remove_file(pd.join(format!("{rid}.denied")));
-        return Some(rid.to_string());
+        return Some((rid.to_string(), approver));
     }
     None
 }
@@ -292,24 +300,73 @@ pub fn list(dir: &Path) -> Vec<PendingRequest> {
 ///
 /// ⚠ 能否写入 `pending\` 目录本身由 ACL 决定（只有 SYSTEM/Administrators 可写），
 /// CLI 层还会额外要求管理员已提权，双重保证。
-pub fn approve(dir: &Path, id: &str) -> Result<PendingRequest, String> {
+///
+/// `by` 是**批准者**身份，写进 `.approved` 并落一条 `consent_approved` 事件。
+/// 不记它，事后只剩「某条命令被执行了」——`caller=` 是调用方不是批准方，
+/// 而批准文件在 `take_approval` 消费时即被删除，没有第二处可查。
+pub fn approve(dir: &Path, id: &str, by: &str) -> Result<PendingRequest, String> {
     let req = load(dir, id)?;
     if now_unix() > req.expires_at_unix {
         cleanup(dir, id);
         return Err(format!("请求 {id} 已过期，未批准"));
     }
     let path = pending_dir(dir).join(format!("{id}.approved"));
-    std::fs::write(&path, &req.request_hash)
+    // 内容从「裸 hash」升级为 JSON，多带批准者与批准时刻。
+    // 读取侧 `parse_approval` 兼容旧格式，升级前已躺着的批准不会失效。
+    let payload = serde_json::json!({
+        "hash": req.request_hash,
+        "by": by,
+        "at": now_unix(),
+    });
+    std::fs::write(&path, serde_json::to_vec(&payload).map_err(|e| e.to_string())?)
         .map_err(|e| format!("写入批准失败（需要管理员权限）: {e}"))?;
+
+    crate::common::log_event(serde_json::json!({
+        "ts": crate::common::now_str(),
+        "type": "consent_approved",
+        "request_id": id,
+        "request_hash": req.request_hash,
+        "approved_by": by,
+        "op": req.op,
+        "params": req.params,
+        "requested_by": req.caller,
+    }));
     Ok(req)
 }
 
+/// 解析 `.approved` 文件内容 → `(请求哈希, 批准者)`。
+///
+/// 兼容两种格式：新版 JSON（`hash`/`by`/`at`）与旧版裸 hash。
+/// 旧格式没有批准者信息，返回带标记的占位串而不是空串 —— 审计里「不知道谁批的」
+/// 和「字段缺失」必须能区分开。
+fn parse_approval(raw: &str) -> (String, String) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if let (Some(h), Some(by)) = (
+            v.get("hash").and_then(|x| x.as_str()),
+            v.get("by").and_then(|x| x.as_str()),
+        ) {
+            return (h.to_string(), by.to_string());
+        }
+    }
+    (raw.trim().to_string(), "unknown(旧格式)".to_string())
+}
+
 /// 拒绝一条请求
-pub fn deny(dir: &Path, id: &str) -> Result<(), String> {
+pub fn deny(dir: &Path, id: &str, by: &str) -> Result<(), String> {
     let req = load(dir, id)?;
     let path = pending_dir(dir).join(format!("{id}.denied"));
     std::fs::write(&path, &req.request_hash)
         .map_err(|e| format!("写入拒绝失败（需要管理员权限）: {e}"))?;
+    crate::common::log_event(serde_json::json!({
+        "ts": crate::common::now_str(),
+        "type": "consent_denied",
+        "request_id": id,
+        "request_hash": req.request_hash,
+        "denied_by": by,
+        "op": req.op,
+        "params": req.params,
+        "requested_by": req.caller,
+    }));
     Ok(())
 }
 
@@ -340,7 +397,7 @@ mod tests {
     fn create_writes_request_with_hash_binding() {
         let d = tmp("create");
         let a = act("Spooler");
-        let req = create(&d, "TEST\\user", 1234, &a, Some("Spooler"), 60).unwrap();
+        let req = create(&d, "TEST\\user", 1234, &a, Some("Spooler"), 60, None).unwrap();
         assert_eq!(req.request_hash.len(), 64);
         let back = load(&d, &req.id).unwrap();
         assert_eq!(back.request_hash, req.request_hash);
@@ -352,11 +409,13 @@ mod tests {
     fn approve_then_replay_is_allowed_once() {
         let d = tmp("approve");
         let a = act("Spooler");
-        let req = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
-        approve(&d, &req.id).unwrap();
+        let req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+        approve(&d, &req.id, "TEST\\admin").unwrap();
 
-        // 第一次重放：应拿到批准
-        assert_eq!(take_approval(&d, &a).as_deref(), Some(req.id.as_str()));
+        // 第一次重放：应拿到批准，且批准者随记录一并带出
+        let (rid, by) = take_approval(&d, &a).expect("首次重放应命中批准");
+        assert_eq!(rid, req.id);
+        assert_eq!(by, "TEST\\admin", "批准者必须能从 .approved 里读回来");
         // 第二次重放：批准已被消费 → 不得再次放行
         assert_eq!(take_approval(&d, &a), None, "批准必须一次性");
         let _ = std::fs::remove_dir_all(&d);
@@ -367,8 +426,8 @@ mod tests {
         // 关键断言（任务书 §7）：确认后参数变化必须重新确认
         let d = tmp("changed");
         let a = act("Spooler");
-        let req = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
-        approve(&d, &req.id).unwrap();
+        let req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+        approve(&d, &req.id, "TEST\\admin").unwrap();
 
         // 目标变了 → 哈希不同 → 不能用同一份批准
         let b = act("WinDefend");
@@ -382,8 +441,8 @@ mod tests {
     fn shell_command_change_requires_new_approval() {
         let d = tmp("shellchg");
         let a = shell("whoami");
-        let req = create(&d, "u", 1, &a, None, 60).unwrap();
-        approve(&d, &req.id).unwrap();
+        let req = create(&d, "u", 1, &a, None, 60, None).unwrap();
+        approve(&d, &req.id, "TEST\\admin").unwrap();
         // 多一个空格也是另一条命令
         assert_eq!(take_approval(&d, &shell("whoami ")), None);
         assert!(take_approval(&d, &shell("whoami")).is_some());
@@ -414,9 +473,9 @@ mod tests {
         let d = tmp("race");
         let a = act("Spooler");
         for round in 0..20 {
-            let _ = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
-            let req = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
-            approve(&d, &req.id).unwrap();
+            let _ = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+            let req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+            approve(&d, &req.id, "TEST\\admin").unwrap();
 
             let mut hits = 0usize;
             std::thread::scope(|s| {
@@ -442,7 +501,7 @@ mod tests {
     fn forged_approval_content_is_ignored() {
         let d = tmp("forge");
         let a = act("Spooler");
-        let req = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
+        let req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
         std::fs::write(pending_dir(&d).join(format!("{}.approved", req.id)), "deadbeef").unwrap();
         assert_eq!(take_approval(&d, &a), None, "内容与哈希不符的批准必须被忽略");
         let _ = std::fs::remove_dir_all(&d);
@@ -453,9 +512,9 @@ mod tests {
         let d = tmp("bind");
         let a = act("Spooler");
         let b = act("WinDefend");
-        let ra = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
-        let _rb = create(&d, "u", 1, &b, Some("WinDefend"), 60).unwrap();
-        approve(&d, &ra.id).unwrap();
+        let ra = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+        let _rb = create(&d, "u", 1, &b, Some("WinDefend"), 60, None).unwrap();
+        approve(&d, &ra.id, "TEST\\admin").unwrap();
         // 把 A 的批准文件复制成 B 的批准文件
         let pd = pending_dir(&d);
         std::fs::copy(
@@ -471,8 +530,8 @@ mod tests {
     fn duplicate_request_reuses_same_rid() {
         let d = tmp("dedup");
         let a = act("Spooler");
-        let r1 = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
-        let r2 = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
+        let r1 = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+        let r2 = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
         assert_eq!(r1.id, r2.id, "同参数重复请求应复用同一条待确认项");
         assert_eq!(list(&d).len(), 1, "不应刷出多条");
         let _ = std::fs::remove_dir_all(&d);
@@ -482,11 +541,11 @@ mod tests {
     fn expired_request_cannot_be_approved() {
         let d = tmp("expired");
         let a = act("Spooler");
-        let mut req = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
+        let mut req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
         req.expires_at_unix = now_unix() - 1;
         let p = pending_dir(&d).join(format!("{}.req.json", req.id));
         std::fs::write(&p, serde_json::to_vec(&req).unwrap()).unwrap();
-        assert!(approve(&d, &req.id).unwrap_err().contains("过期"));
+        assert!(approve(&d, &req.id, "TEST\\admin").unwrap_err().contains("过期"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -494,8 +553,8 @@ mod tests {
     fn stale_approval_of_expired_request_is_not_used() {
         let d = tmp("stale");
         let a = act("Spooler");
-        let mut req = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
-        approve(&d, &req.id).unwrap();
+        let mut req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+        approve(&d, &req.id, "TEST\\admin").unwrap();
         // 事后把请求改成已过期
         req.expires_at_unix = now_unix() - 1;
         let p = pending_dir(&d).join(format!("{}.req.json", req.id));
@@ -516,8 +575,8 @@ mod tests {
     fn deny_marks_request() {
         let d = tmp("deny");
         let a = act("Spooler");
-        let req = create(&d, "u", 1, &a, Some("Spooler"), 60).unwrap();
-        deny(&d, &req.id).unwrap();
+        let req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+        deny(&d, &req.id, "TEST\\admin").unwrap();
         assert!(pending_dir(&d).join(format!("{}.denied", req.id)).exists());
         // 被拒绝的请求不得被批准使用
         assert_eq!(take_approval(&d, &a), None);

@@ -641,3 +641,39 @@ extern "system" {
         ReturnLength: *mut u32,
     ) -> BOOL;
 }
+
+// ---- PE 版本资源（version.dll）----
+//
+// 用途：从二进制的 `VS_VERSIONINFO` 资源读 `FileVersion`，供 `update` 的「拒绝降级」比较。
+//
+// 为什么不用 `<exe> --version`：
+//   1. 那要**执行**目标文件。签名只证明「由 trusted_publishers 中某个证书签署」，
+//      不证明「它就是 Conduit」—— 白名单允许挂多张证书，任何一张签过的任意程序
+//      都会在更新流程里被执行一次。更新只需要验证文件，不需要运行它。
+//   2. 读 stdout 把判定绑死在输出格式上：版本行哪天补上 commit 摘要，
+//      `split_whitespace().last()` 就取到非数字串，解析退化为 0.0.0.0，
+//      于是所有升级都被判成「版本降级」而拒绝，报错还会写成「目标 0.0.0.0」。
+//
+// 资源里的 `VS_FIXEDFILEINFO` 是构建期写入的四段数值，落在签名覆盖范围内，不可伪造。
+
+#[link(name = "version")]
+extern "system" {
+    /// 返回版本资源所需字节数；无资源返回 0。
+    pub fn GetFileVersionInfoSizeW(lptszFilename: PCWSTR, lpdwHandle: *mut u32) -> u32;
+
+    /// 把版本资源读进调用方缓冲（`dwLen` 必须 ≥ 上面返回的字节数）。
+    pub fn GetFileVersionInfoW(
+        lptszFilename: PCWSTR,
+        dwHandle: u32,
+        dwLen: u32,
+        lpData: *mut c_void,
+    ) -> BOOL;
+
+    /// 取资源里的子块。`lpSubBlock` 传 `L"\\"` 得到根块（`VS_FIXEDFILEINFO`）。
+    pub fn VerQueryValueW(
+        pBlock: *const c_void,
+        lpSubBlock: PCWSTR,
+        lplpBuffer: *mut *mut c_void,
+        puLen: *mut u32,
+    ) -> BOOL;
+}

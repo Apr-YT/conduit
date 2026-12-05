@@ -321,8 +321,13 @@ Conduit deny <id>
 `exec.log` 是另一份记录，按行追加、长期保留，格式为：
 
 ```text
-[2026-10-21 16:38:00] caller=MACHINE\user pid=32836 exit=0 cmd=<allow-dev-whoami run_argv confirmed=false>
+[2026-10-21 16:38:00] caller=MACHINE\user pid=32836 exit=0 cmd=<allow-dev-whoami run_argv confirmed=false> whoami
+[2026-10-21 16:39:12] caller=MACHINE\user pid=32840 exit=0 approved_by=MACHINE\admin cmd=<confirm-winget run_argv confirmed=true> winget list
 ```
+
+`cmd=` 之后是**命令本体**（已过 `redact` 脱敏），不是行为摘要；`approved_by=` 只在
+经过人工确认后执行时出现。这两项必须落在这一行里，因为批准文件在消费时即被删除、
+`events.jsonl` 会轮转覆盖 —— 要回答「谁批准了什么」，只有这里还查得到。
 
 ---
 
