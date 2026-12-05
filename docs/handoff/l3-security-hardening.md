@@ -1,7 +1,7 @@
 # l3-security-hardening
 
 > 状态：进行中（代码、文档、部署均已完成；真机 confirm 通道已跑通并通过验收）
-> 更新：2026-12-06 01:15
+> 更新：2026-12-06 02:05
 
 ## 当前目标
 
@@ -56,6 +56,8 @@
 - **部署与 confirm 首通**（2026-12-06 01:00）：新 exe 上线，ACL 变 `RX`，
   四条包管理器规则从 allow 换成 confirm，`pnputil /enum-drivers` 走通
   请求 → 批准 → 执行 → 一次性消费。
+- **帧体不按声明长度预分配**（2026-12-06 01:55）：4 字节帧头能声明 16MB，而这段
+  读取早于令牌校验。实测 10 连接把 SYSTEM 服务的私有提交从 1.2MB 推到 129.8MB。
 
 ## 二轮扫描（2026-12-05 22:40）
 
@@ -376,6 +378,37 @@ SYSTEM/Administrators 可写，Medium 删不动）。High 会话一次清完，`
 修完重新构建并部署（`9B93F131…9A94AE13`，2,487,510 字节），`doctor` 全绿、
 `pending` 对已拒绝请求显示「没有待确认请求」。
 
+## 帧体不按声明长度预分配（2026-12-06 01:55 已完成）
+
+`protocol.rs` 一直没有 fuzz 目标，理由是环境与形态：本机只有 stable 工具链，
+Windows 上 cargo-fuzz 依赖 ASAN 基本跑不起来，而项目是**纯 bin crate**，
+fuzz target 需要一个 lib 依赖（要先拆 `src/lib.rs`）。这一轮先把 fuzz 能咬到的
+最贵的一条直接找出来并修掉，比空挂一个跑不动的 target 有用。
+
+**缺陷**：`read_frame_timeout` 读完 4 字节帧头就 `vec![0u8; len]`，而这段读取
+发生在令牌校验**之前**，管道对任意本机进程可连接。
+
+**实测**（部署机，SYSTEM 服务，操作者是无令牌的 Medium 用户，`NamedPipeClientStream`
+直连 `\\.\pipe\Conduit` 写 4 字节 `00 00 00 01`）：
+
+| 场景 | 私有提交 |
+| --- | --- |
+| 空闲 | 1.2 MB |
+| 单连接 | 峰值 17.3 MB |
+| 10 连接 | 峰值 129.8 MB（+128.6） |
+| 空闲超时（10s）后 | 回落 1.2 MB |
+
+4 字节换 16MB，放大 400 万倍；服务不会崩（超时释放），但可以被反复触发，
+把 SYSTEM 进程的提交内存推到 OOM 线。
+
+**修法**：帧体改成增量缓冲 `FrameBody`：
+- `new(len)` 只预留 `min(len, 64KB)`；
+- 每次读的块 = `max(64KB, 已到达字节)`，即几何增长（16MB 约 9 次系统调用，
+  固定 64KB 步长要 250 多次）；
+- `len` 只用来判断「读到哪算完」，不参与分配。
+
+修复后同条件 10 连接增量 0.9MB（线程栈）。测试见 `docs/测试说明.md` 变异 36。
+
 ## 变更文件
 
 ```
@@ -420,6 +453,10 @@ src/consent.rs（01:10）      approve 拒 .denied 与重复批准；deny 撤销
 src/main.rs（01:10）         doctor 的旧规则建议在 default_decision=allow 时追加警告
 docs/测试说明.md（01:10）    244 个测试、consent 15→19、变异 34–35、范围 15–35
 CHANGELOG.md（01:10）        Fixed：拒绝不是终局（三处）、doctor 建议在 allow 下无效
+src/protocol.rs（01:55）     FrameBody 增量缓冲（new 只预留 min(len,64KB)、
+                            chunk_for 几何增长、reserve_tail、into_vec）；+2 测试
+docs/测试说明.md（01:55）    246 个测试、protocol 42→44、变异 36、范围 15–36、实测内存表
+CHANGELOG.md（01:55）        Fixed：帧体按声明长度预分配（含 4 字节→16MB 实测）
 docs/handoff/l3-security-hardening.md  本文件
 docs/handoff/CURRENT        指向本任务
 project.yaml                current_task / handoff / last_reconciled
@@ -427,10 +464,10 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**244 passed / 0 failed**
-  （2026-12-06 01:02 全量复跑；consent 19 条，比 00:35 那批多 4 条）。
+- `cargo test --target x86_64-pc-windows-gnu`：**246 passed / 0 failed**
+  （2026-12-06 02:00 全量复跑；consent 19 条、protocol 44 条）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
-- 变异验证十九处（17–35），均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
+- 变异验证二十处（17–36），均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
   - 18 `parse_approval` 丢掉 `by` → `approve_then_replay_is_allowed_once` FAILED
   - 19 `VS_FIXEDFILEINFO` 偏移退回 `add(1)/add(2)` → 读到 `1.0.1.5`，断言 FAILED
@@ -454,6 +491,8 @@ project.yaml                current_task / handoff / last_reconciled
     FAILED（`left: 4 / right: 3`，新鲜请求被误删）
   - 34 `approve` 去掉 `.denied` 检查 → `approve_after_deny_is_refused` FAILED
   - 35 `deny` 不删已有 `.approved` → `deny_revokes_existing_approval` FAILED
+  - 36 `FrameBody::new` 改回按声明长度预分配 → `frame_body_does_not_preallocate_declared_length`
+    FAILED（报「预分配了 16777216 字节」）
 - 超时清理路径实测：`ping -n 20 127.0.0.1` + `timeout_ms=800` → `timed_out=true`，
   0.83s 返回，临时打点确认 `killed_by_job=true`（真走 Job，不是回落 taskkill）。
 - 部署机实测（这才是真正的验收）：
@@ -464,15 +503,20 @@ project.yaml                current_task / handoff / last_reconciled
   - `explain winget install 7zip.7zip` → `confirm (rule:confirm-dev-winget)`。
   - confirm 端到端：请求 → approve → 重放执行成功（`pnputil /enum-drivers` 输出
     驱动列表，exit 0）→ 二次重放回到 confirm；拒绝后再 approve 被拒（修好之后）。
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,487,510 字节，
-  2026-12-06 01:00，`FileVersion = 1.5.0`，
-  SHA256 `9B93F1315F8345507738E8BBDECE14E41C782C84B72DAAD3BB7FEEDA9A94AE13`。
-  已部署到 `C:\ProgramData\Conduit\Conduit.exe`，`Get-FileHash` 一致，服务 RUNNING。
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,487,510 字节
+  （与上一版字节数相同，纯属巧合，哈希不同），2026-12-06 02:00，`FileVersion = 1.5.0`，
+  SHA256 `3F45FF0EF2D754219B7F14C79CBB67833F1B6C6F1B8BF8D9960A2C25FBA72E63`。
+  已部署到 `C:\ProgramData\Conduit\Conduit.exe`，`Get-FileHash` 一致，服务 RUNNING，
+  `doctor` 结论「全部正常」。
+- 内存放大实测（部署机，见「帧体不按声明长度预分配」）：修复前 10 连接 +128.6MB，
+  修复后 +0.9MB。
   历次：`4C4FC085…B8CDE64CB`（ACL 前）→ `49B670D4…CE3E814D`（ACL）→
   `A3B33652…7EC043071`（作业 ID）→ `B5CCCB40…379A10D5`（doctor）→
   `00DE6A3B…112EEBFA`（管道抢注）→ `A0EFD460…56F0C2`（jobs 修剪）→
   `BD83DC1A…57D54830`（特权判据）→ `390F5D64…55F4ED3`（作业对象，2,479,796）→
-  `5D0ECA49…BD2D67D6`（TTL，2,481,462）→ 本次（consent 修复 + doctor 文案）。
+  `5D0ECA49…BD2D67D6`（TTL，2,481,462）→ `9B93F131…9A94AE13`（consent 修复 + doctor 文案）→
+  本次 `3F45FF0E…FBA72E63`（帧体增量缓冲）。
+
 ## 未决问题
 
 （00:35 那批「策略未收紧 / 旧二进制 / ACL 仍为 R / confirm 零实战」四条已在
@@ -500,7 +544,12 @@ project.yaml                current_task / handoff / last_reconciled
    记录。这几条以前在真机上从没出现过。
 2. 若要迁到别的机器，先建信任根：`Conduit trust-publisher <已签名 exe>`，
    否则只能靠 `build_dirs` 白名单，等于「谁写得了那个目录谁就能更新服务」。
-3. `protocol.rs` 的 fuzz 目标（唯一剩下的代码侧空白）。
+3. `protocol.rs` 的 fuzz 目标。卡点不是写 target，是前置条件：项目是纯 bin crate，
+   fuzz target 需要一个 lib 依赖；本机只有 stable、Windows 上 ASAN 不可用。
+   两条可行路径：(a) 拆 `src/lib.rs` 把 `protocol` 暴露成 lib，在 Linux CI 上
+   `cargo fuzz` 跑；(b) 不拆，用 `proptest`/手写随机字节的不变量测试覆盖同一层。
+   帧体预分配这条最贵的已经单独修掉（01:55），剩下的是 JSON 层与 `validate_request`
+   的边界，风险低于那一层。
 
 ## 授权边界
 
@@ -723,3 +772,20 @@ confirm 首通的顺序要记清楚，它决定了缺陷怎么被发现的：先
   `Conduit.exe.old` 删不掉、`protocol.rs` 无 fuzz 目标
 - 下一步：观察真实使用中的事件（`exec_timeout` 的 Job 路径、
   `consent_approval_revoked`、包管理器走 confirm），以及给 fuzz 定输入边界
+### 2026-12-06 02:05
+
+帧体预分配。改动：`src/protocol.rs`（`FrameBody` + `FRAME_CHUNK`、`chunk_for` 几何增长、
+`read_frame_timeout` 帧体阶段改写、+2 测试）、`CHANGELOG.md`（Fixed +1）、
+`docs/测试说明.md`（246 个、protocol 44、变异 36、范围 15–36、实测内存表）、本文件。
+
+验证：246 passed / 0 failed；clippy 零告警；变异 36 真红并还原（含 touch）；
+release 2,487,510 字节，SHA256 `3F45FF0E…FBA72E63`，已部署，`doctor` 全部正常。
+
+这条不是从 fuzz 吵架吵出来的，是从「帧头解析在鉴权之前」这个位置推出来候选、
+再在部署机上量出来的：无令牌 Medium 用户连上 `\\.\pipe\Conduit` 写 4 字节
+`00 00 00 01`，服务私有提交 1.2MB → 17.3MB；10 连接 → 129.8MB。
+修复后同条件 0.9MB。
+
+踩的坑：`FrameBody::capacity` 一开始是普通方法，生产构建 clippy 报 dead_code
+（只有测试用），改成 `#[cfg(test)]` 才对。这类「只为断言而存在的访问器」在
+bin crate 里必须标 cfg，否则每条发布构建都会多一条警告。

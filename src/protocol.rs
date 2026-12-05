@@ -224,6 +224,56 @@ pub fn validate_request(req: &Request) -> Result<(), String> {
 }
 
 
+/// 帧体读取的最小扩容步长
+const FRAME_CHUNK: usize = 64 * 1024;
+
+/// 帧体缓冲：容量只随**实际到达**的字节增长，绝不按帧头声明的长度预分配。
+///
+/// 为什么不能按声明长度分配：帧头只有 4 字节，任何连上管道的进程都能声明
+/// `FRAME_MAX_SIZE`（16MB），而 `read_frame_timeout` 发生在令牌校验之前。
+/// 照声明长度 `vec![0u8; len]`，一个未鉴权连接就能让 SYSTEM 服务立刻提交
+/// 16MB；连几十个、每个挂到空闲超时（10s），就能把服务推到提交内存不足。
+/// 声明长度只用来判断「什么时候读完」，不决定分配多少。
+struct FrameBody {
+    buf: Vec<u8>,
+}
+
+impl FrameBody {
+    /// 首块按 `min(len, FRAME_CHUNK)` 预留，其余靠 `reserve_tail` 按实际数据增长
+    fn new(len: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(len.min(FRAME_CHUNK)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// 仅测试用：用于断言「不按声明长度预分配」这个不变量
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// 下一次读取的块大小：`max(FRAME_CHUNK, 已到达字节数)`，即几何增长。
+    /// 固定 64KB 步长会让 16MB 帧多出 250 多次系统调用，几何增长约 9 次足够。
+    fn chunk_for(&self, remaining: usize) -> usize {
+        remaining.min(FRAME_CHUNK.max(self.buf.len()))
+    }
+
+    /// 追加 `n` 字节的空位并返回它的可写切片
+    fn reserve_tail(&mut self, n: usize) -> &mut [u8] {
+        let start = self.buf.len();
+        self.buf.resize(start + n, 0);
+        &mut self.buf[start..]
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
 /// 从文件（包装的管道句柄）读取一帧，采用「空闲超时」计时（毫秒）
 ///
 /// 防线程泄漏：客户端连接后若不发送数据，read_exact 会永久阻塞工作线程。
@@ -299,15 +349,14 @@ pub fn read_frame_timeout(file: &mut File, idle_ms: u64) -> io::Result<Vec<u8>> 
     // 16MB => ~64s + idle，本地管道正常大负载在毫秒级即完成，绝不会触及此上限。
     let body_start = Instant::now();
     let body_hard = idle + Duration::from_millis((len as u64) / 256); // 256 B/ms = 256 KB/s
-    let mut buf = vec![0u8; len];
-    let mut filled = 0usize;
+    let mut body = FrameBody::new(len);
     let mut last_progress = Instant::now();
-    while filled < len {
+    while body.len() < len {
         // 绝对上限始终生效（即便数据在持续涓流也会兜底），防 slow-loris 拖满线程
         if body_start.elapsed() >= body_hard {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("读帧体总超时（已收 {filled}/{len} 字节）"),
+                format!("读帧体总超时（已收 {}/{} 字节）", body.len(), len),
             ));
         }
         let total = peek(handle)?;
@@ -316,18 +365,24 @@ pub fn read_frame_timeout(file: &mut File, idle_ms: u64) -> io::Result<Vec<u8>> 
             if last_progress.elapsed() >= idle {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("读帧体空闲超时（>{idle_ms}ms 无新数据，已收 {filled}/{len} 字节）"),
+                    format!(
+                        "读帧体空闲超时（>{idle_ms}ms 无新数据，已收 {}/{} 字节）",
+                        body.len(),
+                        len
+                    ),
                 ));
             }
             std::thread::sleep(Duration::from_millis(common::PIPE_POLL_INTERVAL_MS));
             continue;
         }
-        let n = (total as usize).min(len - filled);
-        file.read_exact(&mut buf[filled..filled + n])?;
-        filled += n;
+        // 块大小同时受「剩余需求」与「当前可读字节数」约束；容量增长只跟随这里，
+        // 所以帧头声明 16MB 本身不产生任何 16MB 分配。
+        let n = body.chunk_for(len - body.len()).min(total as usize);
+        let dst = body.reserve_tail(n);
+        file.read_exact(dst)?;
         last_progress = Instant::now(); // 有增量：刷新空闲计时
     }
-    Ok(buf)
+    Ok(body.into_vec())
 }
 
 /// 向文件写入一帧
@@ -1235,6 +1290,63 @@ mod tests {
 
         let err = read_frame_timeout(&mut srv, 3_000).expect_err("对端关闭应报错");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "应为 BrokenPipe");
+    }
+
+    // ---------- 帧体不得按声明长度预分配（2026-12-06）----------
+
+    #[test]
+    fn frame_body_does_not_preallocate_declared_length() {
+        // 4 字节帧头就能声明 FRAME_MAX_SIZE，而这段读取发生在令牌校验**之前**。
+        // 照声明长度分配，一个未鉴权连接即可逼 SYSTEM 服务提交 16MB。
+        let body = FrameBody::new(common::FRAME_MAX_SIZE);
+        assert_eq!(body.len(), 0, "声明长度不得产生任何已填充字节");
+        assert!(
+            body.capacity() <= FRAME_CHUNK,
+            "帧体按声明长度预分配了 {} 字节：声明的长度只能决定读到哪，不能决定分配多少",
+            body.capacity()
+        );
+
+        // 真收到一块数据后，容量仍只跟随实际到达量（最多再涨一块）
+        let mut body = FrameBody::new(common::FRAME_MAX_SIZE);
+        body.reserve_tail(FRAME_CHUNK);
+        assert!(
+            body.capacity() <= FRAME_CHUNK * 2,
+            "收到 {} 字节后容量涨到 {}，说明仍在向声明长度扩张",
+            body.len(),
+            body.capacity()
+        );
+    }
+
+    #[test]
+    fn read_frame_partial_body_times_out_without_hanging() {
+        // 声明 16MB、只发 64KB 就停：必须按空闲窗口超时返回，而不是按声明长度
+        // 阻塞到 64 秒，也不能在超时前先把 16MB 提交出去（分配发生在读取循环里）。
+        let (mut srv, cli) = make_pipe_pair("partial");
+        let mut writer = cli.try_clone().unwrap();
+        let declared = common::FRAME_MAX_SIZE as u32;
+        let t = std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = writer.write_all(&declared.to_le_bytes());
+            let _ = writer.write_all(&vec![7u8; FRAME_CHUNK]);
+            let _ = writer.flush();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        });
+
+        let start = std::time::Instant::now();
+        let err = read_frame_timeout(&mut srv, 300).expect_err("帧体不全应超时");
+        let elapsed = start.elapsed();
+        t.join().unwrap();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "应为 TimedOut");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("已收 {FRAME_CHUNK}/{}", common::FRAME_MAX_SIZE)),
+            "错误信息应报告实际收到量与声明长度，实为：{msg}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "应按空闲窗口返回，实际耗时 {elapsed:?}"
+        );
     }
 }
 
