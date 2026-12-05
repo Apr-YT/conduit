@@ -98,6 +98,17 @@
 
 ### Changed
 
+- **`default_decision` 从 `confirm` 改为 `allow`。** 消费者是 AI：落进 confirm
+  的命令会停在 `pending\` 等人批，而批准确认要管理员终端，AI 自己批不了——白名单
+  外的命令因此全部断链。用户逐项确认后选择放行表外命令，换来无人值守可用。
+  仍在生效的闸：内置保护（shell 套壳、磁盘/引导/服务删除、破坏性参数、自我保护）、
+  `deny` 规则、`--shell` 的 `default:shell-confirm`、以及各 confirm 规则。
+  代价说清楚：表外命令不再有任何人工确认，写错一条就直接以 SYSTEM 执行，审计日志
+  是事后唯一的凭据。改前备份 `policy.toml.bak-20261206-062241`，可一条命令回滚。
+  验证：`notepad.exe` / `brokenapp.exe` → `allow (default)`；`exec -- ping …` 端到端
+  exit 0；`winget` / `sc stop` / `reg delete` 仍 `confirm`；`cmd /c`、`sc delete`
+  仍 `deny`；`policy-check.ps1` 13 例全 PASS。
+
 - **`scripts\test.ps1` 把格式检查并入测试流程。** 这一轮才发现 `rustfmt` 组件
   从来没装，`cargo fmt --check` 一直直接报错，153 处格式差异长期没人看见 ——
   「靠人记得去跑」的检查等于没有。现在每次跑测试先执行 `cargo fmt --check`，

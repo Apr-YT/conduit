@@ -39,9 +39,13 @@ $cases = @(
     @{ Name = 'shell host: cmd /c';      Args = @('cmd', '/c', 'winget install 7zip.7zip');            Expect = 'deny\s+\(builtin:shell-host\)' }
     @{ Name = 'shell host: powershell';  Args = @('powershell', '-NoProfile', '-Command', 'whoami');  Expect = 'deny\s+\(builtin:shell-host\)' }
     @{ Name = 'pkg manager: winget';     Args = @('winget', 'install', '7zip.7zip');                  Expect = 'confirm\s+\(rule:confirm-dev-winget\)' }
-    @{ Name = 'unknown app: notepad';    Args = @('notepad.exe');                                     Expect = 'confirm\s+\(default\)' }
+    @{ Name = 'unknown app: notepad';    Args = @('notepad.exe');                                     Expect = 'allow\s+\(default\)' }
     @{ Name = 'allowlisted: whoami';     Args = @('whoami');                                          Expect = 'allow\s+\(rule:allow-dev-whoami\)' }
     @{ Name = 'shell mode: --shell';     Args = @('--shell', 'whoami');                               Expect = 'confirm\s+\(default:shell-confirm\)' }
+    # default_decision was switched to "allow" on 2026-12-06 by explicit
+    # decision: commands not covered by any rule run silently as SYSTEM. This
+    # row pins that choice; the builtin/deny/confirm rows below are what still
+    # stops the machine from being an open door.
     # The eight rules below used to carry decision="allow" while their id and
     # note said "confirm" - they ran silently as SYSTEM. Fixed on 2026-12-06;
     # these rows exist so a regression cannot pass unnoticed again.

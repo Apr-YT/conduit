@@ -1,8 +1,8 @@
 # l3-security-hardening
 
 > 状态：进行中（帧层已抽出并在 WSL 上跑通 fuzz；`explain` 校验与 `policy-check` 已部署；
-> 格式检查已并入 `scripts\test.ps1`；八条错写成 allow 的 confirm 规则已修正并部署）
-> 更新：2026-12-06 05:52
+> 格式检查已并入 `scripts\test.ps1`；八条错写成 allow 的 confirm 规则已修正；默认判定按用户选择改为 allow）
+> 更新：2026-12-06 06:22
 
 ## 当前目标
 
@@ -1065,3 +1065,31 @@ workspace 里的 `fuzz/fuzz_targets/framing.rs`；格式不合规整体 `exit 1`
 的 argv 路径，只能用实际重启请求验证，本轮未做。
 
 未做：`default_decision` 仍是 `confirm`。用户考虑过改成 `allow`，先修这八条再定。
+
+### 2026-12-06 06:22
+
+变更：`scripts\policy-check.ps1`、`CHANGELOG.md`、本文件；部署侧
+`C:\ProgramData\Conduit\policy.toml`（13,603B，SHA256 `E2D29859…E2E4B7D3`）与
+`D:\compile\Conduit\target\policy.hardened.toml` 同步。
+
+实情：`default_decision` 由 `confirm` 改为 `allow`。用户明确选择：这工具给 AI 用，
+落进 confirm 的命令要管理员终端批准，AI 批不了，等于白名单外全部断链。
+改前备份 `policy.toml.bak-20261206-062241`（13,605B，confirm 版），`sc stop` /
+`start` 重启生效。
+
+仍在生效的闸（全部实测）：
+- 内置保护：`cmd /c …` → `deny (builtin:shell-host)`；`sc delete` / `netsh` /
+  `bcdedit` / `diskpart` → `deny (builtin:destructive)`；`icacls` 指向
+  `C:\ProgramData\Conduit` → `deny (builtin:self-protect)`
+- `--shell` → `confirm (default:shell-confirm)`，不受 default 影响
+- 各 confirm 规则：`winget` / `sc stop` / `reg delete` / `takeown` → `confirm`
+- 白名单 → `allow (rule:…)`
+
+验证（机器填）：
+- `notepad.exe` / `brokenapp.exe` → `allow (default)`
+- `exec -- ping -n 1 127.0.0.1` → 端到端 exit 0，无 pending（表外命令真能静默跑）
+- `policy-check.ps1` 13 例全 PASS；`doctor` 九项全绿（默认=allow，规则 67）；
+  `pending` 为空
+
+代价（写清，供以后回看）：表外命令不再有人工确认，AI 写错一条就直接以 SYSTEM 执行，
+`events.jsonl` 是事后唯一凭据。要收紧就把这一行改回 `confirm` 并重启服务。
