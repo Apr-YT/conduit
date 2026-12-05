@@ -1,7 +1,7 @@
 # l3-security-hardening
 
 > 状态：进行中（代码、文档、部署均已完成；真机 confirm 通道已跑通并通过验收）
-> 更新：2026-12-06 02:05
+> 更新：2026-12-06 02:25
 
 ## 当前目标
 
@@ -409,6 +409,46 @@ fuzz target 需要一个 lib 依赖（要先拆 `src/lib.rs`）。这一轮先�
 
 修复后同条件 10 连接增量 0.9MB（线程栈）。测试见 `docs/测试说明.md` 变异 36。
 
+## 策略三开关收紧（2026-12-06 02:20 已完成）
+
+代码侧加固做了十几轮，但部署机策略的三个开关一直是最宽松的取值，等于把门开着。
+这一轮改的是**部署机配置**，没有动代码。
+
+| 开关 | 原值 | 现值 | 不关的后果 |
+| --- | --- | --- | --- |
+| `default_decision` | `allow` | `confirm` | 未列名程序一律 SYSTEM 执行；67 条规则里所有 `allow` 只是快速路径，策略实质是黑名单 |
+| `allow_legacy_shell` | `true` | `false` | 整条 shell 字符串当作 `command` 提交，argv 级判定全部旁路 |
+| `bypass_builtin` | `true` | `false` | 内置的 shell-host / downloader / destructive 拦截失效，只剩 self-protect |
+
+**改前实测（这就是「必须」的证据）**：
+
+| 请求 | 改前 | 改后 |
+| --- | --- | --- |
+| `cmd /c winget install 7zip.7zip` | `allow (default)` | `deny (builtin:shell-host)` |
+| `powershell -Command Get-Process` | `allow (default)` | `deny (builtin:shell-host)` |
+| `winget install 7zip.7zip` | `allow (default)` | `confirm (rule:confirm-dev-winget)` |
+| `notepad.exe` | `allow (default)` | `confirm (default)` |
+| `whoami` | `allow (rule)` | `allow (rule)`（不变） |
+| `--shell "cmd /c dir"` | — | `confirm (default:shell-confirm)` |
+
+第一条是全轮最值的发现：**01:00 那次「把 4 条包管理器从 allow 改 confirm」，在
+`default=allow` + `legacy shell` 下收益为零** —— 加一个 `cmd /c` 前缀就落到 default
+放行，直接执行。规则本身没写错，是三个开关让它失效。
+
+**运维陷阱（下轮要修的代码缺陷）**：`Conduit explain "winget install 7zip.7zip"`
+把整串当成**一个 program**，于是既没有规则命中、也没有内置拦截，返回
+`allow/confirm (default)`，而且不报警。我第一次验证时就因此误判「confirm 规则失效」，
+分 token 传才对。修法：`explain` 在未带 `--shell` 且 program 含空格时报错，
+提示「疑似整串传入，请用 --shell 或分开传参」。
+
+**实施与回滚**：
+- 备份 `policy.toml.bak-20261206-021909`（改前三开关的原值），
+  `policy.toml.bak-20261206-0052`（63 条只删版）、`-0048`（原 67 条）、
+  `-20261201-141546`（更早）。
+- 本地副本 `target\policy.hardened.toml` 已同步同一组值，避免下次重建配置时改回去。
+- 改完 `sc stop/start Conduit`；`doctor` 全绿（`默认=confirm 规则=67`）；
+  `exec -- whoami` 仍返回 `nt authority\system`。
+
 ## 变更文件
 
 ```
@@ -548,7 +588,10 @@ project.yaml                current_task / handoff / last_reconciled
    记录。这几条以前在真机上从没出现过。
 2. 若要迁到别的机器，先建信任根：`Conduit trust-publisher <已签名 exe>`，
    否则只能靠 `build_dirs` 白名单，等于「谁写得了那个目录谁就能更新服务」。
-3. `protocol.rs` 的 fuzz 目标。卡点不是写 target，是前置条件：项目是纯 bin crate，
+3. `explain` 拒绝疑似整串传入（program 含空格且未带 `--shell` 时报错）。这一轮
+   就因为把 `"winget install 7zip.7zip"` 当一个 token 传，拿到假结果、误判成
+   「confirm 规则失效」。工具给出错误解释比不解释更有害。
+4. `protocol.rs` 的 fuzz 目标。卡点不是写 target，是前置条件：项目是纯 bin crate，
    fuzz target 需要一个 lib 依赖；本机只有 stable、Windows 上 ASAN 不可用。
    两条可行路径：(a) 拆 `src/lib.rs` 把 `protocol` 暴露成 lib，在 Linux CI 上
    `cargo fuzz` 跑；(b) 不拆，用 `proptest`/手写随机字节的不变量测试覆盖同一层。
@@ -793,3 +836,26 @@ release 2,487,510 字节，SHA256 `3F45FF0E…FBA72E63`，已部署，`doctor` �
 踩的坑：`FrameBody::capacity` 一开始是普通方法，生产构建 clippy 报 dead_code
 （只有测试用），改成 `#[cfg(test)]` 才对。这类「只为断言而存在的访问器」在
 bin crate 里必须标 cfg，否则每条发布构建都会多一条警告。
+### 2026-12-06 02:25
+
+策略三开关收紧（配置，非代码）。改动：`C:\ProgramData\Conduit\policy.toml` 的
+`default_decision` `allow→confirm`、`allow_legacy_shell` `true→false`、
+`bypass_builtin` `true→false`；本地副本 `target\policy.hardened.toml` 同步；
+本文件。备份 `policy.toml.bak-20261206-021909`。
+
+验证：`doctor` 全绿（默认=confirm、规则=67）；`exec -- whoami` 仍为 SYSTEM；
+`cmd /c …` 与 `powershell …` 现在 `deny (builtin:shell-host)`；
+`winget install` 回到 `confirm (rule:confirm-dev-winget)`；`notepad.exe` 为
+`confirm (default)`；`--shell` 为 `confirm (default:shell-confirm)`。
+
+这一轮的核心不是「改了三个值」，而是发现前面 01:00 那次策略收紧**被旁路**：
+`default=allow` 下加一个 `cmd /c` 前缀就落到默认放行。三个开关才是判定的前提，
+规则只是规则。
+
+踩的坑：`explain` 把整串命令当一个 program 时静默返回 default 结论，我第一次
+验证时据此怀疑「confirm 规则在 default=confirm 下失效」，差点写进文档。
+分 token 传才看到真相。这条已记进「下一步」。
+
+提权过程还踩了一次：带中文注释的 .ps1 在 `powershell -File` 下解析失败
+（`MissingEndParenthesisInMethodCall`，exit 1 且无日志），改成纯 ASCII 脚本后正常。
+以后 UAC 脚本一律不留中文。
