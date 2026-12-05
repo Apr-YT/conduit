@@ -1269,7 +1269,16 @@ fn restart_service(name: &str) -> exec::ExecResult {
 /// `Conduit server` 会连一条请求都不受理。真正的服务进程不重建该标志 ——
 /// 那是运维停用（删 flag）后唯一可靠的生效方式。
 pub fn run_pipe_server_forever() {
-    /* 先加固目录 ACL / 建启用标志，再读令牌 —— 顺序与 run_pipe_server 一致：
+    // 修剪历史作业放在最前：`set_enabled` 会把数据目录 ACL 收紧，之后安装用户
+    // 只剩 `R`，非 SYSTEM 进程就删不动这些文件了。生产里服务是 SYSTEM、早晚删得动，
+    // 但「先清再紧」本身更稳，也让前台演练能真实验证修剪。
+    exec::prune_jobs(
+        &common::data_dir().join("jobs"),
+        exec::JOB_KEEP,
+        exec::JOB_PRUNE_MIN_AGE,
+        exec::JOB_MAX_AGE,
+    );
+    /* 再加固目录 ACL / 建启用标志，最后读令牌 —— 顺序与 run_pipe_server 一致：
      * ensure_token 会复验目录 DACL，ACL 还没固化时先读会让复验失败。 */
     if let Err(e) = common::set_enabled(true) {
         // 前台模式：启用标志/ACL 失败也必须显式告警（原先静默吞错）
@@ -1368,6 +1377,16 @@ pub fn run_pipe_server(stop_event: winapi_raw::HANDLE) -> Result<(), String> {
         "type": "service_start",
         "pipe": common::pipe_name(),
     }));
+
+    // 修剪历史作业。只有服务进程对 `jobs\` 有写权限（安装用户是 RX），所以这里和
+    // spawn 路径是仅有的两个修剪点；服务重启也是唯一能覆盖「一直没新建作业、
+    // 历史却已经堆满」的时机。
+    exec::prune_jobs(
+        &dir.join("jobs"),
+        exec::JOB_KEEP,
+        exec::JOB_PRUNE_MIN_AGE,
+        exec::JOB_MAX_AGE,
+    );
 
     let stop_event_usize = stop_event as usize;
 

@@ -240,6 +240,125 @@ fn jobs_dir() -> std::path::PathBuf {
     crate::common::data_dir().join("jobs")
 }
 
+/// 后台作业的保留上限。超过这个数量时从最旧的开始删。
+pub const JOB_KEEP: usize = 200;
+
+/// 修剪时不动这么新的作业——用户刚拿到 ID，可能正要去 `Conduit jobs <id>` 看输出。
+pub const JOB_PRUNE_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// 不论数量多少，超过这个年龄一律删。
+pub const JOB_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// 修剪 `jobs\`，返回删掉的作业数。
+///
+/// 原来作业输出只增不减：`Conduit jobs` 每次把目录里所有 `.json` 读进内存排序，
+/// 几千份之后列表本身开始拖；`.out` 是完整 stdout，一次 `cargo build` 几十 MB，
+/// 压在系统盘上没有上限。
+///
+/// 四种情况不动：`min_age` 内刚落地的、`state = running` 的（进程还在往里写）、
+/// 还在 `keep` 名次内的、`asu-` 前缀的（`as_user` 的临时文件，不归这里管）。
+///
+/// 删除失败一律忽略：清理是维护动作，不该让新建作业跟着失败。
+pub fn prune_jobs(
+    dir: &std::path::Path,
+    keep: usize,
+    min_age: Duration,
+    max_age: Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let age_of = |t: std::time::SystemTime| now.duration_since(t).unwrap_or_default();
+
+    // (stem, mtime, state)
+    let mut jobs: Vec<(String, std::time::SystemTime, String)> = Vec::new();
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|x| x.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if stem.starts_with("asu-") {
+            continue;
+        }
+        let mtime = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let state = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
+        known.insert(stem.clone());
+        jobs.push((stem, mtime, state));
+    }
+
+    // 最旧的在前；`excess` 是必须让出去的名额数。
+    jobs.sort_by_key(|(_, t, _)| *t);
+    let excess = jobs.len().saturating_sub(keep);
+    let mut removed = 0;
+
+    for (idx, (stem, mtime, state)) in jobs.iter().enumerate() {
+        let age = age_of(*mtime);
+        let too_old = age > max_age;
+        if !(too_old || idx < excess) {
+            continue;
+        }
+        if age < min_age && !too_old {
+            continue;
+        }
+        // 还在跑的不抢着删：正常情况下一次任何 `spawn` 都会顺手把它转成 finished，
+        // 这里删掉会打断活进程正在写的 `.out`。
+        if state == "running" && !too_old {
+            continue;
+        }
+        let mut hit = false;
+        for ext in ["json", "out", "err"] {
+            if std::fs::remove_file(dir.join(format!("{stem}.{ext}"))).is_ok() {
+                hit = true;
+            }
+        }
+        if hit {
+            removed += 1;
+        }
+    }
+
+    // 孤儿输出：有 `.out`/`.err` 却没有 `.json`（写 json 前进程被杀、或手工清了一半）。
+    // 它们进不了上面的名单，但同样占空间；按最保守的年龄线收。
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            let Some(ext) = path.extension().and_then(|x| x.to_str()) else {
+                continue;
+            };
+            if ext != "out" && ext != "err" {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|x| x.to_str()) else {
+                continue;
+            };
+            if stem.starts_with("asu-") || known.contains(stem) {
+                continue;
+            }
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if age_of(mtime) > min_age.max(max_age) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    removed
+}
+
 /// 后台执行 argv：立即返回作业 ID，输出写入 `%ProgramData%\Conduit\jobs\<id>.out|.err`。
 ///
 /// 用于超过 `run --timeout` 上限（10 分钟）的活儿：编译、大文件复制、压缩虚拟磁盘。
@@ -280,6 +399,9 @@ pub fn spawn_background_shell(command: &str, cwd: Option<&str>) -> Result<String
 fn spawn_background_builder(mut builder: Command) -> Result<String, String> {
     let dir = jobs_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建作业目录失败: {e}"))?;
+    // 每次新建作业顺手修剪一次。后台作业是低频操作，扫一遍 200 个文件的目录可忽略，
+    // 换来的是 `jobs\` 始终守在上限内，不依赖任何定时器。
+    prune_jobs(&dir, JOB_KEEP, JOB_PRUNE_MIN_AGE, JOB_MAX_AGE);
     let id = new_job_id();
     let out_path = dir.join(format!("{id}.out"));
     let err_path = dir.join(format!("{id}.err"));
@@ -1233,10 +1355,11 @@ fn encode_script(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_cmd_meta, new_job_id, run_argv, run_command, run_script_file_in, truncate_utf8,
-        writable_cwd, writable_program_dir,
+        escape_cmd_meta, new_job_id, prune_jobs, run_argv, run_command, run_script_file_in,
+        truncate_utf8, writable_cwd, writable_program_dir,
     };
     use std::os::windows::io::AsRawHandle;
+    use std::time::Duration;
 
     // ---------- 输出编码（UTF-16 / GBK / UTF-8）----------
 
@@ -1675,5 +1798,111 @@ mod tests {
                 "System32 不得被判为可写 cwd"
             );
         }
+    }
+
+    // ================= jobs\ 修剪 =================
+
+    /// 造一份作业的三个文件，并把 mtime 拨到 `age` 之前。
+    fn make_job(dir: &std::path::Path, stem: &str, state: &str, age: Duration) {
+        let meta = serde_json::json!({ "id": stem, "pid": 1, "state": state, "started": "x" });
+        std::fs::write(dir.join(format!("{stem}.json")), meta.to_string()).unwrap();
+        std::fs::write(dir.join(format!("{stem}.out")), b"stdout").unwrap();
+        std::fs::write(dir.join(format!("{stem}.err")), b"stderr").unwrap();
+        let when = std::time::SystemTime::now()
+            .checked_sub(age)
+            .unwrap_or(std::time::UNIX_EPOCH);
+        for ext in ["json", "out", "err"] {
+            let p = dir.join(format!("{stem}.{ext}"));
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(when).unwrap();
+        }
+    }
+
+    fn job_dir(tag: &str) -> std::path::PathBuf {
+        // 每个用例独立目录：并行跑时共用同名字会互相删文件
+        let dir = std::env::temp_dir().join(format!(
+            "CONDUIT-jobs-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时作业目录失败");
+        dir
+    }
+
+    #[test]
+    fn prune_jobs_keeps_newest_n_and_removes_outputs() {
+        let dir = job_dir("keep");
+        for i in 0..5u64 {
+            // i=0 最旧
+            make_job(
+                &dir,
+                &format!("100{i}-0"),
+                "finished",
+                Duration::from_secs(3600 * (10 - i)),
+            );
+        }
+        let removed = prune_jobs(&dir, 2, Duration::ZERO, Duration::from_secs(60 * 60 * 24 * 30));
+        assert_eq!(removed, 3, "应当只留最新 2 份，删掉 3 份");
+        assert!(!dir.join("1000-0.json").exists(), "最旧的 json 要删");
+        assert!(!dir.join("1000-0.out").exists(), "输出要跟 json 一起删，不能留孤儿");
+        assert!(!dir.join("1000-0.err").exists(), "错误输出同理");
+        assert!(dir.join("1004-0.json").exists(), "最新的必须留着");
+        assert!(dir.join("1003-0.out").exists(), "次新的也必须留着");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_jobs_spares_running_and_fresh() {
+        let dir = job_dir("spare");
+        // 很旧但还在跑：不抢着删（进程正在往里写 .out）
+        make_job(&dir, "2000-0", "running", Duration::from_secs(3600 * 48));
+        // 已结束但刚落地的：用户可能正要查
+        make_job(&dir, "2001-0", "finished", Duration::from_secs(60));
+        // 名额下限设为 0，逼着「数量」判据对这两个都成立，验证的只剩状态与年龄
+        let removed = prune_jobs(&dir, 0, Duration::from_secs(3600), Duration::from_secs(3600 * 24 * 7));
+        assert_eq!(removed, 0, "running 与刚落地的都不能删");
+        assert!(dir.join("2000-0.out").exists());
+        assert!(dir.join("2001-0.out").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_jobs_removes_only_over_age_when_under_quota() {
+        let dir = job_dir("age");
+        // 数量远低于 keep，但超过 7 天：仍然要删（输出可能含敏感路径与参数）
+        make_job(&dir, "3000-0", "finished", Duration::from_secs(3600 * 24 * 30));
+        make_job(&dir, "3001-0", "finished", Duration::from_secs(60));
+        let removed = prune_jobs(&dir, 200, Duration::from_secs(3600), Duration::from_secs(3600 * 24 * 7));
+        assert_eq!(removed, 1, "只该删超龄的那份");
+        assert!(!dir.join("3000-0.json").exists());
+        assert!(dir.join("3001-0.json").exists(), "新的那份不能删");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_jobs_leaves_asu_prefix_alone() {
+        let dir = job_dir("asu");
+        // as_user 的临时文件也住在这个目录，修剪逻辑不该碰
+        make_job(&dir, "asu-4000", "finished", Duration::from_secs(3600 * 24 * 30));
+        let removed = prune_jobs(&dir, 0, Duration::ZERO, Duration::from_secs(3600));
+        assert_eq!(removed, 0, "asu- 前缀不归作业修剪管");
+        assert!(dir.join("asu-4000.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_jobs_removes_stale_orphan_outputs() {
+        let dir = job_dir("orphan");
+        // 只有 .out、没有 .json：json 写之前进程就被杀了
+        let orphan = dir.join("5000-0.out");
+        std::fs::write(&orphan, b"leftover").unwrap();
+        let f = std::fs::File::options().write(true).open(&orphan).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600 * 24 * 30))
+            .unwrap();
+        let removed = prune_jobs(&dir, 200, Duration::from_secs(3600), Duration::from_secs(3600 * 24 * 7));
+        assert_eq!(removed, 0, "孤儿不算一次作业删除，但文件要清掉");
+        assert!(!orphan.exists(), "超龄孤儿输出必须被清掉");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

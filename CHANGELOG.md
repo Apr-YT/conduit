@@ -7,6 +7,20 @@
 
 ### Added
 
+- **`jobs\` 按数量与年龄自动修剪。** 后台作业输出原本只增不减：`Conduit jobs`
+  每次把目录里所有 `.json` 读进内存排序，几千份之后列表本身开始拖；`.out` 是完整
+  stdout，一次 `cargo build` 几十 MB，压在系统盘上没有上限。
+  现在 `exec::prune_jobs` 在**服务启动**与**每次新建作业**时各跑一次，判据三条：
+  超过 `JOB_KEEP`（200 份）的按 mtime 从旧到新删；超过 7 天的一律删（输出可能含
+  敏感路径与参数）；没有 `.json` 的孤儿 `.out`/`.err` 按 7 天线清。
+  四种情况不动：`state = running`（进程还在往里写）、一小时内刚落地的（用户可能正
+  要去 `Conduit jobs <id>` 看）、还在 200 名内的、`asu-` 前缀（`as_user` 的临时文件）。
+  前台 `Conduit server` 的修剪放在 `set_enabled` **之前**：那一步会把数据目录 ACL
+  收紧到安装用户只剩 `R`，之后再删就删不动了。
+  实测：隔离数据目录里造 3 份 30 天前的作业 + 1 份当天的，启动服务后 9 个旧文件
+  全部消失、当天那份的两个文件保留。变异验证：`excess` 恒 0 后
+  `prune_jobs_keeps_newest_n_and_removes_outputs` FAILED；去掉 `running` 守卫后
+  `prune_jobs_spares_running_and_fresh` FAILED。
 - `scripts/check-sync.sh`：收尾一致性检查。改 `project.yaml` 里 `public_paths`
   的文件却没动 `docs_to_update`、或改 `config_paths` 却没更新 `env_example` 时
   返回 1 并列出漏项；默认对比「未提交改动 + 最近一次提交」，`--base <ref>` 可指定

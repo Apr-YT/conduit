@@ -1,7 +1,7 @@
 # l3-security-hardening
 
 > 状态：进行中（代码与文档已完成，部署未做）
-> 更新：2026-12-05 22:50
+> 更新：2026-12-05 23:05
 
 ## 当前目标
 
@@ -78,13 +78,12 @@
 
 ## 还没做的（按价值排）
 
-1. **`jobs\` 无上限无清理**：后台作业输出永久堆积，`jobs` 目录只增不减。
-2. **`enable_privilege` 失败不留痕**：只返回 bool，降权链路排障时没有线索。
-3. `pending\` 无 TTL 清扫、`events.jsonl` 两代轮转、超时杀树后可能留 SYSTEM 孤儿
+1. **`enable_privilege` 失败不留痕**：只返回 bool，降权链路排障时没有线索。
+2. `pending\` 无 TTL 清扫、`events.jsonl` 两代轮转、超时杀树后可能留 SYSTEM 孤儿
    （建议 Job Object，代码里已有 Job，但 `taskkill` 路径没走它）。
 
-（原第 1 条「命名管道没有首实例保护」本轮已做，见「管道抢注防护」一节；
-原「没有 `Conduit doctor`」更早已补。）
+（原第 1 条「命名管道没有首实例保护」见「管道抢注防护」，原第 2 条「`jobs\` 无上限」
+见「作业目录修剪」，原「没有 `Conduit doctor`」更早已补。）
 
 ## doctor 补的三项（2026-12-05 22:45 已完成）
 
@@ -163,6 +162,33 @@ WARN 旧规则    4 条已收紧的 allow 规则仍在生效（winget/choco/scoo
 首实例创建失败）在本机**无标志时也是绿的**——测试进程本来就没权限建第二实例，
 分不出「因为标志」还是「因为权限」。变异 24 第一版就是靠行为断言，跑了没红。
 
+## 作业目录修剪（2026-12-05 23:05 已完成）
+
+`jobs\` 原先只增不减：`Conduit jobs` 把目录里每个 `.json` 读进内存再排序，几千份
+之后列表自己就慢了；`.out` 是完整 stdout，一次 `cargo build` 几十 MB。
+
+`exec::prune_jobs(dir, keep, min_age, max_age)` 三条判据：
+
+- 超过 `JOB_KEEP`（200 份）的，按 mtime 从旧到新删；
+- 超过 7 天的一律删（`.out` 里有用户路径、参数、有时还有令牌被命令带进输出的可能）；
+- 没有 `.json` 的孤儿 `.out`/`.err`（写 json 前进程就被杀了）按 7 天线清。
+
+四类不动：`state = running`、一小时内刚落地的、还在 200 名内的、`asu-` 前缀
+（`as_user` 的临时文件住在同一个目录）。
+
+两个调用点：`spawn_background_builder`（新建作业时）与两个 serve 入口（启动时）。
+前台 `run_pipe_server_forever` 的修剪刻意放在 `set_enabled` **之前** —— 那一步会把
+数据目录 ACL 收到安装用户只剩 `R`，挂在后面就再也删不动（本机演练正是这样第一步
+没删掉，才发现的）。
+
+**实测**（隔离数据目录，`CONDUIT_DATA_DIR` + `CONDUIT_PIPE_NAME`）：造 3 份 30 天前
+的作业（9 个文件）+ 1 份当天的（2 个文件），启动 `Conduit server` 后只剩当天的
+`9103-0.json` / `9103-0.out`。
+
+顺带确认了一件事：ACL 收紧后 Medium 会话对该目录直接 `拒绝访问`，`Get-ChildItem`
+返回空、看起来像"文件全被删了"。判断修剪结果必须先 `icacls /reset /T` 复位再列，
+否则会拿到假结论。
+
 ## 变更文件
 
 ```
@@ -200,8 +226,8 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**228 passed / 0 failed**
-  （2026-12-05 22:47 全量复跑）。
+- `cargo test --target x86_64-pc-windows-gnu`：**233 passed / 0 failed**
+  （2026-12-05 23:04 全量复跑）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
 - 变异验证九处，均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
@@ -216,11 +242,14 @@ project.yaml                current_task / handoff / last_reconciled
   - 24 `pipe_open_mode` 不叠加 `FILE_FLAG_FIRST_PIPE_INSTANCE` → 位断言 FAILED
     （行为断言不红，原因见「管道抢注防护」末段）
   - 25 `image_allowed` 恒 true → `image_allowed_rejects_foreign_image` FAILED
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,459,866 字节，
-  2026-12-05 22:47，`FileVersion = 1.5.0`，
-  SHA256 `00DE6A3B441BD694EB19663F2EAAC47A642C609CB903E73F3B843758112EEBFA`。
+  - 26 `prune_jobs` 的 `excess` 恒 0 → `prune_jobs_keeps_newest_n_and_removes_outputs` FAILED
+  - 27 去掉 `running` 守卫 → `prune_jobs_spares_running_and_fresh` FAILED
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,474,915 字节，
+  2026-12-05 23:05，`FileVersion = 1.5.0`，
+  SHA256 `A0EFD460AF9DE9BE1795ACBDB0C9050D3C9D856BC8AFF8B0DD1A67500B56F0C2`。
   历次：`4C4FC085…B8CDE64CB`（ACL 前）→ `49B670D4…CE3E814D`（ACL）→
-  `A3B33652…7EC043071`（作业 ID）→ `B5CCCB40…379A10D5`（doctor）→ 本次。
+  `A3B33652…7EC043071`（作业 ID）→ `B5CCCB40…379A10D5`（doctor）→
+  `00DE6A3B…112EEBFA`（管道抢注）→ 本次。
 
 ## 未决问题
 
@@ -382,3 +411,19 @@ release 2,459,866 字节，SHA256 `00DE6A3B…112EEBFA`。
 实例（缺 `FILE_CREATE_PIPE_INSTANCE`），行为断言在无标志时也绿。改成断言
 `pipe_open_mode` 的位之后才红。这条和 22:40 的 `writable_cwd` 是同一类问题——
 「测试通过」需要一个能解释得通的失败路径才算数。
+
+### 2026-12-05 23:05
+
+`jobs\` 加修剪。改动：`src/exec.rs`（`prune_jobs` + 三个常量 + 在
+`spawn_background_builder` 调用 + 5 测试）、`src/server.rs`（两个 serve 入口调用；
+前台那处放在 `set_enabled` 之前）、`README.md`（命令表补 `Conduit jobs` 与保留策略）、
+`CHANGELOG.md`（Added +1）、`docs/测试说明.md`（233 个、exec 39、变异 26–27）。
+
+验证：233 passed / 0 failed；clippy 零告警；变异 26、27 真红并还原（含 touch）；
+release 2,474,915 字节，SHA256 `A0EFD460…56F0C2`；
+`Conduit exec whoami` 仍返回 `nt authority\system`。
+
+真机：隔离数据目录 3 份 30 天作业全删、当天那份保留。
+
+踩到的判断陷阱：`Get-ChildItem` 在 ACL 收紧后返回空，**不是文件被删而是读不到**。
+第一轮演练差点写成「全部被删」，靠 `icacls /reset /T` 复位后才看到真实结果。

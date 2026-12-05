@@ -165,10 +165,15 @@ Conduit config migrate     执行旧布局/旧格式迁移（管理员）
 Conduit signature <exe>    查看 Authenticode 签名与信任状态
 Conduit trust-publisher <exe>  把该证书加入 update 信任根（管理员）
 Conduit server             前台运行管道服务（调试/隔离演练用）
+Conduit jobs [id]          列出后台作业 / 查看指定作业的输出
 Conduit tail [选项]        实时跟随 events.jsonl
 Conduit --version          打印版本
 Conduit -h                 命令行帮助
 ```
+
+后台作业（`jobs\`）只保留最近 200 份，且超过 7 天的一律清理；修剪在服务启动和每次
+新建作业时各跑一次。正在跑的作业与最近一小时内刚落地的不会被删——刚拿到 ID 就要
+看输出是正常用法。
 
 只有 `install` 这一次需要管理员。它除了注册服务，还会给当前用户 SID 追加服务的 `GRGX` 权限  
 （`GENERIC_READ|GENERIC_EXECUTE`，包含 `QUERY_STATUS`、`START`、`STOP`），此后以该用户身份运行的  
