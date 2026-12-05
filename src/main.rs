@@ -2092,6 +2092,105 @@ fn doctor() -> Result<(), String> {
         }
     }
 
+    // 数据目录 ACL —— 2026-12-05 实测故障的正主。
+    // 客户端 `Conduit.exe` 就住在数据目录里，安装用户必须有**执行位**；
+    // 只授 `R`（FILE_GENERIC_READ，不含 FILE_EXECUTE）时非提权会话直接 Access is denied，
+    // 而「不需要 UAC 提权」正是这个中继存在的理由。这条以前 doctor 不查，
+    // 于是故障表现成「命令跑不起来」，没人知道是 ACL。
+    let data_dir = common::data_dir();
+    if !data_dir.is_dir() {
+        println!(
+            "  {} 数据目录  {} 不存在（未安装？）",
+            c(C_RED, "FAIL", on),
+            data_dir.display()
+        );
+        failures += 1;
+    } else {
+        match common::verify_dir_acl(&data_dir) {
+            Ok(()) => println!(
+                "  {} 数据目录  {}（无宽泛主体可写，SYSTEM 完全控制）",
+                c(C_GREEN, "OK  ", on),
+                data_dir.display()
+            ),
+            Err(e) => {
+                println!(
+                    "  {} 数据目录  {}",
+                    c(C_RED, "FAIL", on),
+                    e.0
+                );
+                failures += 1;
+            }
+        }
+        match common::granted_user_sid() {
+            None => {
+                println!(
+                    "  {} 安装用户  SID 未知（state\\sid.txt 缺失）",
+                    c(C_RED, "FAIL", on)
+                );
+                println!(
+                    "            {}管道 ACL 会退回 INTERACTIVE：所有交互登录用户都能拿 SYSTEM",
+                    c(C_RED, "! ", on)
+                );
+                failures += 1;
+            }
+            Some(sid) => match common::dir_ace_mask(&data_dir, &sid) {
+                Some(m) if m & common::FILE_EXECUTE != 0 => println!(
+                    "  {} 安装用户  可读+可执行（掩码 0x{m:08X}）",
+                    c(C_GREEN, "OK  ", on)
+                ),
+                Some(m) => {
+                    println!(
+                        "  {} 安装用户  缺执行位（掩码 0x{m:08X}）",
+                        c(C_RED, "FAIL", on)
+                    );
+                    println!(
+                        "            {}Conduit.exe 在这个目录里，非提权会话会 Access is denied",
+                        c(C_RED, "! ", on)
+                    );
+                    println!("            处置：重启服务（启动时经 set_dir_acl 重写）或重跑 Conduit install");
+                    failures += 1;
+                }
+                None => {
+                    println!(
+                        "  {} 安装用户  数据目录上没有显式 ACE",
+                        c(C_RED, "FAIL", on)
+                    );
+                    println!("            后果：客户端读不到 secrets\\token.txt，中继整体不可用");
+                    failures += 1;
+                }
+            },
+        }
+    }
+
+    // 管道：服务在跑不等于管道能连。ACL 挡住客户端、实例全忙，表现都是「叫不动」。
+    let pipe_wide = common::to_wide(&common::pipe_name());
+    let pipe_ready = unsafe { winapi_raw::WaitNamedPipeW(pipe_wide.as_ptr(), 1) };
+    if pipe_ready != 0 {
+        println!("  {} 管道      可连接", c(C_GREEN, "OK  ", on));
+    } else {
+        let err = unsafe { winapi_raw::GetLastError() };
+        if err == winapi_raw::ERROR_FILE_NOT_FOUND {
+            println!(
+                "  {} 管道      {} 不存在（服务未运行或未建管道）",
+                c(C_RED, "FAIL", on),
+                common::pipe_name()
+            );
+            failures += 1;
+        } else if err == winapi_raw::ERROR_PIPE_BUSY || err == winapi_raw::ERROR_SEM_TIMEOUT {
+            println!(
+                "  {} 管道      存在但 1ms 内没有空闲实例（并发请求全部在占槽）",
+                c(C_YELLOW, "WARN", on)
+            );
+            warnings += 1;
+        } else {
+            println!(
+                "  {} 管道      探测失败 err={err}（可能被 ACL 拒绝）",
+                c(C_YELLOW, "WARN", on)
+            );
+            warnings += 1;
+        }
+    }
+
     // 共享令牌
     if common::read_token().is_some() {
         println!("  {} 令牌      已就绪", c(C_GREEN, "OK  ", on));
@@ -2129,6 +2228,23 @@ fn doctor() -> Result<(), String> {
             eff.policy.file.default_decision.as_str(),
             rule_count
         );
+        // 只查**本轮被收紧的那四个**，不是所有 allow-dev-*。
+        // 判据在 policy::stale_tightened_rules 里，注释写了为什么不能广撒网
+        // （55 条 allow-dev-* 里大多是 autonomy 模式有意放行的构建工具）。
+        let stale = policy::stale_tightened_rules(&eff.policy.file.rules);
+        if !stale.is_empty() {
+            println!(
+                "  {} 旧规则    {} 条已收紧的 allow 规则仍在生效",
+                c(C_YELLOW, "WARN", on),
+                stale.len()
+            );
+            for id in &stale {
+                println!("            {id}");
+            }
+            println!("            后果：对应的包管理器/驱动安装仍会自动放行，不走确认");
+            println!("            处置：删掉 policy.toml 里这 {} 段 [[rules]]（rules.d 覆盖不了 allow）", stale.len());
+            warnings += 1;
+        }
     }
 
     // 自愈快照
@@ -2199,6 +2315,9 @@ fn doctor() -> Result<(), String> {
             failures,
             warnings
         );
+        // 退出码必须能反映「有问题」：doctor 的主要用法之一是被脚本或 Agent 调用，
+        // 打印一堆 FAIL 却 return Ok，等于让调用方以为一切正常。
+        return Err(format!("{failures} 项失败"));
     } else if warnings > 0 {
         println!("{} {} 项警告，功能可用", c(C_YELLOW, "结论:", on), warnings);
     } else {

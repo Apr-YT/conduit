@@ -21,6 +21,21 @@
   `version.rc`，与图标走同一套 `windres` / `rc.exe` 调用与降级逻辑（编译器缺失时
   只告警、不阻断构建）。版本号因此落在签名覆盖范围内 —— 改了它签名就失效，
   成为 `update` 判断「拒绝降级」时唯一不可伪造的输入。
+- **`Conduit doctor` 补三项检查，并在有 FAIL 时返回非零退出码。**
+  新增：
+  1. **数据目录 ACL**（`verify_dir_acl`）+ **安装用户执行位**（`dir_ace_mask` 断言
+     `FILE_EXECUTE`）。2026-12-05 实测故障的正主：数据目录只授 `R` 时
+     `Conduit.exe` 跑不起来，而非提权可用正是这个中继的存在理由。以前 doctor 不查，
+     故障只能表现为「命令跑不起来」，没人知道是 ACL。
+  2. **管道连通性**（`WaitNamedPipeW` 1ms 探测）。服务 RUNNING 与管道可连是两件事，
+     客户端被 ACL 挡住或实例全忙，表现都是「叫不动」。
+  3. **旧规则残留**（`policy::stale_tightened_rules`）。`policy.toml` 已存在时新默认
+     不会重建，`winget`/`choco`/`scoop`/`pnputil` 四条会继续以 allow 生效；
+     判定顺序 allow 先于 confirm，`rules.d` 补规则也盖不住。只查这四条、不广撒网
+     —— 打出来 55 条 `allow-dev-*`、其中大半是 autonomy 模式有意放行的构建工具，
+     一起报会教人删掉正常配置。
+  退出码改为有 FAIL 时返回 `Err`（进程退出 1）：doctor 的主要用法之一就是被脚本或
+  Agent 调用，打印一堆 FAIL 却 `Ok(())` 等于让调用方以为一切正常。
 - **`policy_decision` 审计事件增加 `cwd_writable`。** 表示本次请求的工作目录是否
   对非特权用户可写。它不参与判定，只做记录：`CreateProcess` 的 `lpCurrentDirectory`
   决定子进程当前目录，`LoadLibrary("x.dll")` 这类相对名加载会搜当前目录，

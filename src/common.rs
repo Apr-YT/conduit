@@ -704,6 +704,14 @@ const WRITE_BITS: u32 = 0x0000_0002   // FILE_WRITE_DATA
     | 0x1000_0000                     // GENERIC_ALL
     | 0x4000_0000; // GENERIC_WRITE
 
+/// `FILE_EXECUTE`：目录内文件的可执行位。
+///
+/// 单独列出来是因为一个真实故障（2026-12-05 实测）：`R` 是 `FILE_GENERIC_READ`，
+/// **不含这一位**。而 `Conduit.exe` 就住在数据目录里，客户端必须能启动它 ——
+/// 只授 `R` 时非提权会话跑 `Conduit exec` 直接 `Access is denied`。
+/// 生产侧授的是 icacls 文本 `RX`；这个常量给 `Conduit doctor` 自检与测试断言用。
+pub const FILE_EXECUTE: u32 = 0x0000_0020;
+
 /// 绝不允许对数据目录持有写权限的「宽泛主体」SID。
 ///
 /// 用 SID 而不是账户名：`icacls` 输出的是本地化显示名，
@@ -719,6 +727,89 @@ fn dangerous_write_sid(sid: &str) -> Option<&'static str> {
         "S-1-5-2" => "NETWORK",
         _ => return None,
     })
+}
+
+/// 某个主体在目录 DACL 上被**授予**的权限位并集（掩码）。
+///
+/// 只累加 `ACCESS_ALLOWED_ACE_TYPE`，deny ACE 不参与 —— 回答的是「它被授予了什么」，
+/// 不是「它最终有效权限是什么」（后者还要叠加 deny 与整条继承链）。
+/// 用途是自检：确认安装用户确实拿到了 `FILE_EXECUTE`。`R` 是 `FILE_GENERIC_READ`，
+/// **不含这一位**，只授 `R` 时目录里的 `Conduit.exe` 跑不起来（2026-12-05 实测，
+/// 非提权会话直接 `Access is denied`）。
+///
+/// 不解析 `icacls` 文本：它输出本地化显示名与权限缩写，中文系统上按字符串断言必然脆。
+pub fn dir_ace_mask(dir: &std::path::Path, want_sid: &str) -> Option<u32> {
+    use core::ffi::c_void;
+    use winapi_raw as w;
+
+    let wide = to_wide(dir.to_string_lossy().as_ref());
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let rc = unsafe {
+        w::GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            w::SE_FILE_OBJECT,
+            w::DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 || sd.is_null() || dacl.is_null() {
+        return None;
+    }
+
+    struct SdGuard(*mut c_void);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    winapi_raw::LocalFree(self.0);
+                }
+            }
+        }
+    }
+    let _guard = SdGuard(sd);
+
+    let mut info = w::ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    let ok = unsafe {
+        w::GetAclInformation(
+            dacl,
+            &mut info as *mut _ as *mut c_void,
+            std::mem::size_of::<w::ACL_SIZE_INFORMATION>() as u32,
+            w::ACL_SIZE_INFORMATION_CLASS,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let mut mask = 0u32;
+    let mut found = false;
+    for i in 0..info.AceCount {
+        let mut ace: *mut c_void = std::ptr::null_mut();
+        if unsafe { w::GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
+            continue;
+        }
+        let p = ace as *const u8;
+        if unsafe { *p } != w::ACCESS_ALLOWED_ACE_TYPE {
+            continue;
+        }
+        let m = unsafe { *(p.add(4) as *const u32) };
+        if let Some(sid) = sid_to_string(unsafe { p.add(8) } as *const c_void) {
+            if sid.eq_ignore_ascii_case(want_sid) {
+                mask |= m;
+                found = true;
+            }
+        }
+    }
+    found.then_some(mask)
 }
 
 /// 解析目录的真实 DACL，校验三条不变量：
@@ -1412,11 +1503,10 @@ mod tests {
 
     /// `FILE_EXECUTE`：目录内文件的可执行位（掩码断言用）。
     ///
-    /// 生产代码里授的是 icacls 文本 `RX`，二进制掩码只在这层校验时用得上，
-    /// 所以常量放在测试模块内 —— 放外面会被「never used」告警指着。
-    /// 一个真实故障（2026-12-05 实测）：`R` 是 `FILE_GENERIC_READ`，**不含这一位**，
-    /// 而 `Conduit.exe` 就住在数据目录里，客户端必须能启动它。
-    const FILE_EXECUTE: u32 = 0x0000_0020;
+    /// 生产代码里授的是 icacls 文本 `RX`，这个二进制常量给测试与 `Conduit doctor`
+    /// 的自检用：一个真实故障（2026-12-05 实测）—— `R` 是 `FILE_GENERIC_READ`，
+    /// **不含这一位**，而 `Conduit.exe` 就住在数据目录里，客户端必须能启动它。
+    use super::FILE_EXECUTE;
 
     /// 行尾连续的 `(...)` 权限组从哪个字节开始；行尾不是权限组时返回 None。
     fn perms_start(line: &str) -> Option<usize> {
@@ -1711,66 +1801,11 @@ mod tests {
     ///
     /// 用二进制 DACL 而不是 `icacls` 文本：后者输出本地化显示名与权限简写，
     /// 中文系统上按字符串断言必然脆。
+    ///
+    /// 实现已提升为生产函数 `common::dir_ace_mask`（`Conduit doctor` 用同一条判据），
+    /// 这里只留一层薄包装，避免测试与自检各写一份 DACL 遍历。
     fn dacl_mask_for(dir: &std::path::Path, want: &str) -> Option<u32> {
-        use core::ffi::c_void;
-        use winapi_raw as w;
-
-        let wide = to_wide(dir.to_string_lossy().as_ref());
-        let mut dacl: *mut c_void = std::ptr::null_mut();
-        let mut sd: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe {
-            w::GetNamedSecurityInfoW(
-                wide.as_ptr(),
-                w::SE_FILE_OBJECT,
-                w::DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut dacl,
-                std::ptr::null_mut(),
-                &mut sd,
-            )
-        };
-        if rc != 0 || sd.is_null() || dacl.is_null() {
-            return None;
-        }
-        let mut info = w::ACL_SIZE_INFORMATION {
-            AceCount: 0,
-            AclBytesInUse: 0,
-            AclBytesFree: 0,
-        };
-        let mut mask = 0u32;
-        let mut found = false;
-        let ok = unsafe {
-            w::GetAclInformation(
-                dacl,
-                &mut info as *mut _ as *mut c_void,
-                std::mem::size_of::<w::ACL_SIZE_INFORMATION>() as u32,
-                w::ACL_SIZE_INFORMATION_CLASS,
-            )
-        };
-        if ok != 0 {
-            for i in 0..info.AceCount {
-                let mut ace: *mut c_void = std::ptr::null_mut();
-                if unsafe { w::GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
-                    continue;
-                }
-                let p = ace as *const u8;
-                if unsafe { *p } != w::ACCESS_ALLOWED_ACE_TYPE {
-                    continue;
-                }
-                let m = unsafe { *(p.add(4) as *const u32) };
-                if let Some(sid) = sid_to_string(unsafe { p.add(8) } as *const c_void) {
-                    if sid.eq_ignore_ascii_case(want) {
-                        mask |= m;
-                        found = true;
-                    }
-                }
-            }
-        }
-        unsafe {
-            w::LocalFree(sd);
-        }
-        found.then_some(mask)
+        super::dir_ace_mask(dir, want)
     }
 
     /// ⚠ 安全回归（2026-12-05 线上故障）：安装用户必须能**执行**数据目录里的

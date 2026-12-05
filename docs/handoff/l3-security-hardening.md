@@ -78,17 +78,49 @@
 
 ## 还没做的（按价值排）
 
-1. **`Conduit doctor`**：一条命令回答「为什么不能用」。本轮踩的两个坑（数据目录缺
-   执行位、ACL 改不动要提权）本该被它一眼看出。检查项：服务状态、数据目录 ACL
-   是否 `RX`、客户端 exe 能否执行、`secrets\token.txt` 可读性、管道能否连通、
-   策略里是否还留着 `allow-dev-*`。这是目前最大的功能缺口。
-2. **命名管道没有首实例保护**：`CreateNamedPipeW` 缺 `FILE_FLAG_FIRST_PIPE_INSTANCE`。
+1. **命名管道没有首实例保护**：`CreateNamedPipeW` 缺 `FILE_FLAG_FIRST_PIPE_INSTANCE`。
    低权限进程可抢先创建同名管道，客户端可能把令牌发给假服务。改动要区分首实例与
    后续实例，风险中等，需单独一轮。
-3. **`jobs\` 无上限无清理**：后台作业输出永久堆积，`jobs` 目录只增不减。
-4. **`enable_privilege` 失败不留痕**：只返回 bool，降权链路排障时没有线索。
-5. `pending\` 无 TTL 清扫、`events.jsonl` 两代轮转、超时杀树后可能留 SYSTEM 孤儿
+2. **`jobs\` 无上限无清理**：后台作业输出永久堆积，`jobs` 目录只增不减。
+3. **`enable_privilege` 失败不留痕**：只返回 bool，降权链路排障时没有线索。
+4. `pending\` 无 TTL 清扫、`events.jsonl` 两代轮转、超时杀树后可能留 SYSTEM 孤儿
    （建议 Job Object，代码里已有 Job，但 `taskkill` 路径没走它）。
+
+（原第 1 条「没有 `Conduit doctor`」已在本轮补上，见下节。）
+
+## doctor 补的三项（2026-12-05 22:45 已完成）
+
+`Conduit doctor` 原本已查服务/令牌/启用标志/策略/快照/审计/坏文件，但**恰恰不查
+本轮踩的那个坑**。补上：
+
+1. **数据目录 ACL + 安装用户执行位**。`verify_dir_acl` 判「无宽泛主体可写」，
+   `dir_ace_mask` 判 `FILE_EXECUTE` 是否置位。后者是 2026-12-05 故障的正主：
+   只授 `R` 时目录里的 `Conduit.exe` 跑不起来，而那正是中继存在的理由。
+2. **管道连通性**：`WaitNamedPipeW(1ms)`。服务 RUNNING 与管道可连是两件事。
+3. **旧规则残留**：只查 `TIGHTENED_RULE_IDS` 四条，不广撒网（`allow-dev-*` 本机共
+   55 条，大半是正常构建工具，一起报会教人删正常配置）。
+
+退出码：有 FAIL 时 `return Err` → 进程退出 1。doctor 主要用法之一就是被脚本或 Agent
+调用，打印一堆 FAIL 却 `Ok(())` 等于骗调用方。
+
+**真机实跑（本机，release 二进制）**：
+
+```
+OK   服务      运行中
+OK   数据目录  C:\ProgramData\Conduit（无宽泛主体可写，SYSTEM 完全控制）
+FAIL 安装用户  缺执行位（掩码 0x00120089）
+     ! Conduit.exe 在这个目录里，非提权会话会 Access is denied
+     处置：重启服务（启动时经 set_dir_acl 重写）或重跑 Conduit install
+OK   管道      可连接
+OK   令牌      已就绪
+OK   启用标志  开
+OK   策略      模式=autonomy 默认=allow 规则=67
+WARN 旧规则    4 条已收紧的 allow 规则仍在生效（winget/choco/scoop/pnputil）
+结论: 1 项失败、1 项警告        → 退出码 1
+```
+
+两个 FAIL/WARN 都是本机真实的待办（ACL 未重写、旧策略未收），不是误报 ——
+这条自检第一次跑就抓到了之前靠人工反推半天的东西。
 
 ## 变更文件
 
@@ -97,18 +129,22 @@ build.rs                    生成 version.rc，抽出 embed_rc，两处资源�
 src/winapi_raw.rs           version.dll 三个函数声明
 src/service.rs              pe_file_version 替换 probe_version/version_tuple（+166/-…）
 src/common.rs               dir_writable_by_unprivileged、sid_is_untrusted_writer、log_exec 加 approved_by；
-                            set_one_dir_acl 的 R→RX、测试加 dacl_mask_for 与执行位断言
+                            set_one_dir_acl 的 R→RX、测试加 dacl_mask_for 与执行位断言；
+                            dacl_mask_for 提升为 pub dir_ace_mask、FILE_EXECUTE 提回生产侧
 src/exec.rs                 writable_program_dir；修 run_as_user 过时注释；
                             new_job_id 加自增序号；新增 writable_cwd
 src/server.rs               PATH 解析门、approver 传递、Deny/Confirm 审计行补 params；
                             policy_decision 加 cwd_writable
 src/consent.rs              approve/deny 加 by、.approved 转 JSON、parse_approval、take_approval 返回元组
-src/policy.rs               dev 数组收紧、构建工具 arg_forbid；Action::cwd() 访问器
-src/main.rs                 current_user()，approve/deny 传批准者
-CHANGELOG.md                Unreleased：Added 1、Changed 1、Fixed 3
-README.md                   exec.log 格式示例补命令本体与 approved_by
+src/policy.rs               dev 数组收紧、构建工具 arg_forbid；Action::cwd() 访问器；
+                            TIGHTENED_RULE_IDS 与 stale_tightened_rules
+src/main.rs                 current_user()，approve/deny 传批准者；
+                            doctor 补数据目录/执行位/管道/旧规则四项，FAIL 时退出码 1
+CHANGELOG.md                Unreleased：Added 2、Changed 1、Fixed 3
+README.md                   exec.log 格式示例补命令本体与 approved_by；
+                            命令表补 doctor、事件表补 cwd_writable
 docs/授权策略.md             §2 PATH 解析门、§4 默认列表与构建工具判据
-docs/测试说明.md             219 个测试、服务矩阵 4→5、变异 17–20
+docs/测试说明.md             225 个测试、服务矩阵 4→5、变异 17–23、mtime 陷阱
 scripts/git-hooks/pre-commit  diff 加 core.quotepath=false，修中文路径被判越界
 docs/handoff/l3-security-hardening.md  本文件
 docs/handoff/CURRENT        指向本任务
@@ -117,11 +153,11 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**223 passed / 0 failed**
-  （2026-12-05 22:38 全量复跑）。
+- `cargo test --target x86_64-pc-windows-gnu`：**225 passed / 0 failed**
+  （2026-12-05 22:32 全量复跑）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警
-  （`FILE_EXECUTE` 只在测试断言里用，已挪进测试模块，否则 release 构建报 never used）。
-- 变异验证六处，均真红后还原（`还原校验: OK`）：
+  （`FILE_EXECUTE` 已提回生产侧，doctor 与测试都用它，不再有 never used）。
+- 变异验证七处，均真红后还原（`还原校验: OK`）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
   - 18 `parse_approval` 丢掉 `by` → `approve_then_replay_is_allowed_once` FAILED
   - 19 `VS_FIXEDFILEINFO` 偏移退回 `add(1)/add(2)` → 读到 `1.0.1.5`，断言 FAILED
@@ -130,10 +166,12 @@ project.yaml                current_task / handoff / last_reconciled
   - 21 作业 ID 退回「秒-毫秒」→ `new_job_id_is_unique_within_same_millisecond` FAILED，
     报「作业 ID 出现重复」
   - 22 `writable_cwd` 恒 false → `writable_cwd_flags_user_writable_dir` FAILED
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,441,272 字节，
-  2026-12-05 22:39，`FileVersion = 1.5.0`，
-  SHA256 `A3B33652954892A0C89CB2ACEABD9FD51B3E83D4D642492D81FC9877EC043071`。
-  历次：ACL 修复前 `4C4FC085…B8CDE64CB`，ACL 修复后 `49B670D4…CE3E814D`。
+  - 23 旧规则判据放宽成「凡 `allow-dev-` 皆报」→ 两条判据测试同时 FAILED
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,451,000 字节，
+  2026-12-05 22:32，`FileVersion = 1.5.0`，
+  SHA256 `B5CCCB4008C54EC6A2C1AD5A0D43E188CAF2A845520B3A79132F9075379A10D5`。
+  历次：`4C4FC085…B8CDE64CB`（ACL 前）→ `49B670D4…CE3E814D`（ACL）→
+  `A3B33652…7EC043071`（作业 ID）→ 本次。
 
 ## 未决问题
 
@@ -257,3 +295,21 @@ release 2,441,272 字节，SHA256 `A3B33652…7EC043071`。
 `CONDUIT_DATA_DIR`，`state\sid.txt` 读不到，owner 未知，分支不成立。
 改用 `icacls` 显式授 Everyone 写之后稳定。这条写进了测试说明，因为它说明
 「测试通过」在并行环境下不等于结论成立。
+
+### 2026-12-05 22:45
+
+`Conduit doctor` 补三项 + 退出码。改动：`src/main.rs`（doctor 四段）、
+`src/common.rs`（`dir_ace_mask` 提升为 pub、`FILE_EXECUTE` 回到生产侧）、
+`src/policy.rs`（`TIGHTENED_RULE_IDS` / `stale_tightened_rules` + 2 测试）、
+`README.md`（命令表 + 事件字段）、`CHANGELOG.md`（Added 2）、
+`docs/测试说明.md`（225 个、policy 46→48、变异 23、mtime 陷阱一节）。
+
+验证：225 passed / 0 failed；clippy 零告警；变异 23 真红并还原；
+release 2,451,000 字节，SHA256 `B5CCCB40…379A10D5`。
+
+**真机实跑抓到了正主**：`FAIL 安装用户 缺执行位（掩码 0x00120089）`。这条正是前一天
+靠人从「拒绝访问」反推了半天才定位的东西，现在一条命令直接指出来，还带处置建议。
+
+过程中踩到一个会伪造结论的陷阱：变异还原用 `Copy-Item`/`Move-Item` 会保留原 mtime，
+cargo 因此不重编，拿变异版二进制去跑，得到「还原后仍红」的假结果。必须在还原后
+`touch` 源文件。已写进 `docs/测试说明.md`，本轮差点因此误判变异 23 没通过。

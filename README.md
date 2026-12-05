@@ -146,6 +146,8 @@ Conduit rotate-token       轮换共享令牌（写盘后服务端自动热加�
 Conduit start              启动服务（install 授权后非提权即可）
 Conduit stop               停止服务（install 授权后非提权即可）
 Conduit status             查询服务状态
+Conduit doctor             自检：服务 / 数据目录 ACL / 安装用户执行位 / 管道 / 令牌 /
+                           策略 / 旧规则残留（有 FAIL 时退出码 1，可被脚本消费）
 Conduit update <新exe路径>  自主更新（需 Authenticode 签名 + 信任根，失败自动回滚）
 Conduit exec <程序> [参数]  结构化执行，不经 shell（策略可精确授权，推荐主入口）
 Conduit op <操作> [--target X]  结构化操作（query_system_info / query_service /

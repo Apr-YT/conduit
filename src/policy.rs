@@ -359,6 +359,35 @@ pub struct Rule {
     pub note: Option<String>,
 }
 
+/// 已被默认策略移出「自动允许组」的四条规则 id。
+///
+/// 判据不是「危险」，是「它们本身就是执行器」：`winget` 装包的 MSI install script、
+/// `choco` 的 PowerShell 包脚本都以调用者（SYSTEM）身份跑；`pnputil /add-driver … /install`
+/// 动的是内核。四条都改判 confirm，见 `config.rs` 的默认策略。
+///
+/// 独立成常量是因为 `Conduit doctor` 要据此检查**旧机器**：`policy.toml` 已存在时
+/// 新默认不会重建，这四条会继续以 allow 生效，而判定顺序 allow 先于 confirm，
+/// `rules.d` 里补规则也盖不住。
+pub const TIGHTENED_RULE_IDS: [&str; 4] = [
+    "allow-dev-winget",
+    "allow-dev-choco",
+    "allow-dev-scoop",
+    "allow-dev-pnputil",
+];
+
+/// 在给定规则集里找出「本应收紧、却仍以 allow 存在」的那几条 id。
+///
+/// 只看 [`TIGHTENED_RULE_IDS`]，不看全部 `allow-dev-*`：后者里绝大多数是
+/// autonomy 模式下有意放行的构建工具（`git` / `cargo` / `rustc` …），
+/// 把它们一起报成问题等于教人删掉正常配置。
+pub fn stale_tightened_rules(rules: &[Rule]) -> Vec<&str> {
+    TIGHTENED_RULE_IDS
+        .iter()
+        .copied()
+        .filter(|id| rules.iter().any(|r| r.id == *id))
+        .collect()
+}
+
 impl Rule {
     fn matches(&self, action: &Action<'_>) -> bool {
         if let Some(op) = self.op {
@@ -1778,6 +1807,46 @@ impl Default for PolicyFile {
 #[allow(clippy::assertions_on_constants)]
 mod tests {
     use super::*;
+
+    /// 造一条只带 id 的规则，用于检查 id 类判据。
+    fn rule_with_id(id: &str) -> Rule {
+        Rule {
+            id: id.to_string(),
+            decision: Decision::Allow,
+            op: None,
+            program: None,
+            program_path: None,
+            arg_prefix: vec![],
+            arg_forbid: vec![],
+            target: None,
+            cwd_roots: vec![],
+            note: None,
+        }
+    }
+
+    #[test]
+    fn stale_tightened_rules_reports_only_the_tightened_four() {
+        // 关键点：allow-dev-git 这类构建工具是 autonomy 模式有意放行的，
+        // 不能被报成「旧规则」——否则 doctor 会教人删掉正常配置。
+        let rules = vec![
+            rule_with_id("allow-dev-git"),
+            rule_with_id("allow-dev-cargo"),
+            rule_with_id("allow-dev-winget"),
+            rule_with_id("allow-dev-pnputil"),
+            rule_with_id("deny-format"),
+        ];
+        let got = stale_tightened_rules(&rules);
+        assert_eq!(got, vec!["allow-dev-winget", "allow-dev-pnputil"]);
+    }
+
+    #[test]
+    fn stale_tightened_rules_empty_when_only_build_tools() {
+        let rules = vec![rule_with_id("allow-dev-git"), rule_with_id("allow-dev-rustc")];
+        assert!(
+            stale_tightened_rules(&rules).is_empty(),
+            "只有构建工具时不得报旧规则"
+        );
+    }
 
     fn policy() -> Policy {
         Policy {
