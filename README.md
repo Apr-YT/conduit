@@ -277,7 +277,7 @@ Conduit deny <id>
   "token": "<32字节十六进制令牌>",
   "command": "<命令或脚本文本，含 \\n 即脚本模式>",
   "cwd": "<可选工作目录>",
-  "timeout_ms": 60000          // 可选，默认 60000；超时后 taskkill /T 杀整棵进程树
+  "timeout_ms": 60000          // 可选，默认 60000；超时后按 Job 成员身份终止整条命令的进程树
 }
 
 // 服务端 -> 客户端：Response
@@ -296,6 +296,14 @@ Conduit deny <id>
 | 正常 | `true` | `null` | 被执命令的退出码 |
 | 鉴权失败 / 已禁用 | `false` | 非空 | `-1` |
 | 超时 | `false` | `"执行超时"` | `-1`（进程树已终止） |
+
+进程树的生命周期有两条边界，都靠 Windows 作业对象（Job）而不是父子链：
+
+1. **超时**：终止这条命令的作业对象，它按内核记的成员身份清掉全部后代；`cmd /c`
+   把活儿交出去后自己先退出、或子进程主动脱离，也不影响清理。
+2. **命令返回**：这条命令的作业对象句柄一关，其中**仍在跑**的后代一并被清掉。也就是说
+   「命令跑完了、但它在后台还挂着个进程」这种情况不会留下 SYSTEM 孤儿。后台作业
+   （`Conduit job`）不受影响，那里要的正是长期运行。
 
 ### 输出编码
 
@@ -336,8 +344,14 @@ Conduit deny <id>
 `%TEMP%` 里跑」。
 
 其余事件用于排障：`exec_error` `exec_timeout` `exec_nonzero_exit` `taskkill_failed`  
-`temp_cleanup_failed` `connection_timeout` `acl_setup_failed` `token_rotate` `service_start`  
+`child_job_assign_failed` `temp_cleanup_failed` `connection_timeout` `acl_setup_failed`
+`token_rotate` `service_start`  
 `confirm_consumed` `update_rejected` `update_rollback` `update_done` `pipe_name_squatted`。
+
+超时清理的安置顺序是「每条命令一个 Job → `taskkill /T` → `child.kill()`」：Job 按内核
+记的成员身份终止，`taskkill /T` 只认父子链，链一断就够不着。`taskkill_failed` 带
+`path: "job+taskkill"` 表示前两条路都没成，这时才会看到它；`child_job_assign_failed`
+表示子进程没能进「这条命令的 Job」而回落到了全局 Job —— 保护还在，但粒度变粗。
 
 `pipe_name_squatted` 表示服务启动时发现 `\\.\pipe\Conduit` 已被别的进程占着：
 首实例带 `FILE_FLAG_FIRST_PIPE_INSTANCE`，名字被占时 `CreateNamedPipeW` 直接失败，

@@ -191,6 +191,31 @@
   **0 字节**。变异验证：去掉 `FILE_FLAG_FIRST_PIPE_INSTANCE` 后
   `first_pipe_instance_flag_rejects_existing_name` FAILED；`image_allowed` 恒返回
   true 后 `image_allowed_rejects_foreign_image` FAILED。
+- **超时杀树走 `taskkill /T`，杀不到脱离父子链的后代。** `taskkill /PID … /T /F`
+  靠进程树的父子链接递归：`cmd /c` 把活儿交给子进程后自己先退出、或子进程用
+  `CREATE_BREAKAWAY_FROM_JOB` / `DETACHED_PROCESS` 脱开，链一断就递归不到，剩下的
+  进程带着 SYSTEM 身份继续跑。Job 成员身份是内核记的、与父子链无关，所以超时改为
+  `TerminateJobObject`。全局 Job 里有中继自身，对它终止会把中继一起杀掉，因此加了
+  第二层「每条命令一个 Job」（`create_child_job`）：超时先终止它，失败才回落
+  `taskkill /T`，再失败 `child.kill()`，`taskkill_failed` 事件带
+  `path: "job+taskkill"`。为让子进程能被 assign 到不相交的 Job，全局 Job 的
+  `LimitFlags` 加 `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` —— 否则子进程一出生就是
+  全局 Job 成员，再 assign 到另一个 Job 会 `ACCESS_DENIED`。
+  **行为变化**：`run_child` 返回前 `CloseHandle` 这条命令的 Job（`KILL_ON_JOB_CLOSE`），
+  于是**命令结束后它残留的后代会被清掉**，不再继续以 SYSTEM 跑下去。后台作业
+  （`Conduit job`）不走这条路径，行为不变。
+  验证：实测超时分支 `killed_by_job=true`（`ping -n 20` 在 800ms 超时下 0.83s 返回）。
+  `child_job_close_kills_grandchildren_after_parent_exits` 用「父进程立刻退出、
+  孙进程 `start /b` 继续跑」的树证明后代被清掉；把 `CloseHandle` 换成空操作后
+  该测试 FAILED。
+- **`SILENT_BREAKAWAY_OK` 让后台作业默认脱离级联保护。** 上一改动之后子进程不再
+  自动继承全局 Job，而 `spawn_background_builder` 原本正是靠继承获得「中继一死
+  连带清掉」的保护，于是变成裸奔：中继被杀时后台作业会带着 SYSTEM 身份留在机器上。
+  改为 spawn 后显式 `bind_child_to_job`（只进全局 Job，不进「每条命令一个」的 Job
+  —— 那个 Job 在命令结束时关句柄就会连坐杀掉成员）。
+  `child_is_bound_to_kill_on_close_job` 补了绑定前的断言：`IsProcessInJob` 必须为假，
+  钉住「必须显式绑定」这个前提；去掉 `SILENT_BREAKAWAY_OK` 后该断言 FAILED
+  （`left: 1`）。
 
 
 ## [1.5.0] - 2026-12-01

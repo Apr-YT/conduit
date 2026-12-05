@@ -78,12 +78,13 @@
 
 ## 还没做的（按价值排）
 
-1. `pending\` 无 TTL 清扫、超时杀树后可能留 SYSTEM 孤儿
-   （建议 Job Object，代码里已有 Job，但 `taskkill` 路径没走它）。
+1. `pending\` 无 TTL 清扫 —— 只在访问时清理，长期无人批准时请求文件会一直堆着
+   （里面含命令原文与 cwd，属于敏感内容长期驻留）。
 
-（原「命名管道没有首实例保护」见「管道抢注防护」，「`jobs\` 无上限」见「作业目录修剪」，
-「`events.jsonl` 两代轮转」与「`enable_privilege` 失败不留痕」见「特权判据与日志轮转」，
-「没有 `Conduit doctor`」更早已补。）
+（「超时杀树可能留 SYSTEM 孤儿」见「超时杀树改走作业对象」，「命名管道没有首实例保护」
+见「管道抢注防护」，「`jobs\` 无上限」见「作业目录修剪」，「`events.jsonl` 两代轮转」
+与「`enable_privilege` 失败不留痕」见「特权判据与日志轮转」，「没有 `Conduit doctor`」
+更早已补。）
 
 ## doctor 补的三项（2026-12-05 22:45 已完成）
 
@@ -216,6 +217,53 @@ WARN 旧规则    4 条已收紧的 allow 规则仍在生效（winget/choco/scoo
 2.1MB 的旧 `events.jsonl` 放着也没触发轮转。改用 `LogFile` 的单元测试覆盖阈值分支，
 比从外面喂数据更直接。
 
+## 超时杀树改走作业对象（2026-12-06 00:25 已完成）
+
+handoff 里剩的最后一条硬缺陷：**超时杀树可能留 SYSTEM 孤儿**。
+
+`taskkill /PID … /T /F` 按进程树的父子链接递归。两种常见情形让链断掉：
+`cmd /c` 把活儿交给子进程后自己先退出；子进程用 `CREATE_BREAKAWAY_FROM_JOB` /
+`DETACHED_PROCESS` 主动脱开。链一断，递归不到的那些进程带着 SYSTEM 身份继续跑。
+作业对象的成员身份是内核记的，与父子链无关，所以清理应走 `TerminateJobObject`。
+
+障碍：已有的全局 `EXEC_JOB` 里有**中继自身**（这样 fork 出来的后代才自动是成员，
+避开「spawn 之后、assign 之前」漏掉孙进程的窗口），对它终止会把中继一起杀掉。
+于是加了第二层「每条命令一个 Job」：
+
+- `exec_job()` 的 `LimitFlags` 改为 `KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK`。
+  后者的作用是让子进程**默认不继承**全局 Job —— 否则它一出生就是全局成员，再 assign
+  到另一个不相交的 Job 会 `ACCESS_DENIED`。
+- `create_child_job()`：per-execution Job，带 `KILL_ON_JOB_CLOSE`，任一失败返回 `None`。
+- `bind_child_to_jobs(child, child_job)`：先试 per-exec Job，失败记
+  `child_job_assign_failed` 并回落 `bind_child_to_job`（全局 Job）。这个回落是必需的：
+  `SILENT_BREAKAWAY_OK` 的代价就是 assign 失败时子进程落在两套 Job 之外。
+- `run_child` 超时分支改为：先 `TerminateJobObject(child_job, 1)`（非 0 即成功），
+  失败才 `taskkill /T /F`，再失败 `child.kill()`，`taskkill_failed` 事件带
+  `"path": "job+taskkill"`。
+- `run_child` 返回前 `CloseHandle(child_job)`：`KILL_ON_JOB_CLOSE` 顺带清掉命令返回后
+  仍在跑的后代。**这是有意改变的行为**：以前「命令跑完、后台还挂着进程」会留下
+  SYSTEM 孤儿，现在会一并清掉；后台作业 `Conduit job` 不走这条路径，不受影响。
+
+**改这一处顺手挖出的第二个缺陷**：全局 Job 开了 `SILENT_BREAKAWAY_OK` 之后，子进程
+不再自动继承它，而 `spawn_background_builder` 原本正是靠继承拿到「中继一死、后台作业
+连带清掉」的保护。不改就是裸奔：中继被杀时后台作业会带着 SYSTEM 身份留在机器上。
+补了 spawn 后显式 `bind_child_to_job`（只进全局 Job —— 不能进 per-exec Job，那个 Job
+在命令结束时关句柄就会连坐杀掉长期运行的后台作业）。
+
+实测：
+
+- 超时分支 `killed_by_job=true`（临时打点，`ping -n 20` 在 800ms 超时下 0.83s 返回）。
+  这说明本机真走 Job 路径，`taskkill` 只是备用，不是主路径。
+- `child_is_bound_to_kill_on_close_job` 补的「绑定前 `IsProcessInJob` 必须为假」
+  断言实测为假 → 通过，证明「必须显式绑定」这个前提成立。
+
+踩的坑：第一版 `child_job_close_kills_grandchildren_after_parent_exits` **假绿**。
+用 `start "" /b "带引号的程序路径"` 启动孙进程，本机报
+`The filename, directory name, or volume label syntax is incorrect` —— 空标题 + `/b`
++ 引号串的组合被 `start` 误解析，孙进程根本没起来，「finished 不存在」被误读成
+「被杀掉了」。去掉引号后才真跑起来（临时目录路径不含空格，够用）。补了
+`inner-started` 标记断言「孙进程确实执行到自己的第一行」，才排除这种假绿。
+
 ## 变更文件
 
 ```
@@ -246,6 +294,11 @@ README.md                   exec.log 格式示例补命令本体与 approved_by�
 docs/授权策略.md             §2 PATH 解析门、§4 默认列表与构建工具判据
 docs/测试说明.md             228 个测试、protocol 40→42、server 32→33、变异 17–25、mtime 陷阱
 scripts/git-hooks/pre-commit  diff 加 core.quotepath=false，修中文路径被判越界
+src/exec.rs（00:25）         超时杀树改走作业对象：exec_job 加 SILENT_BREAKAWAY_OK、
+                            create_child_job、bind_child_to_jobs、超时分支 TerminateJobObject、
+                            返回前 CloseHandle(child_job)；spawn_background_builder 显式绑定全局 Job
+src/winapi_raw.rs（00:25）   TerminateJobObject、JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+docs/测试说明.md（00:25）    238 个测试、exec 40→42、变异 31–32
 docs/handoff/l3-security-hardening.md  本文件
 docs/handoff/CURRENT        指向本任务
 project.yaml                current_task / handoff / last_reconciled
@@ -253,8 +306,8 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**236 passed / 0 failed**
-  （2026-12-05 23:21 全量复跑）。
+- `cargo test --target x86_64-pc-windows-gnu`：**238 passed / 0 failed**
+  （2026-12-06 00:22 全量复跑）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
 - 变异验证九处，均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
@@ -274,12 +327,19 @@ project.yaml                current_task / handoff / last_reconciled
   - 28 `privilege_enable_ok` 只看 `ok != 0` → `privilege_enable_ok_rejects_not_all_assigned` FAILED
   - 29 链循环改成 `1..1` → `rotate_chain_keeps_requested_generations` FAILED
   - 30 轮转阈值改成 `u64::MAX` → `log_file_rotates_chain_when_exceeding_max` FAILED
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,477,945 字节，
-  2026-12-05 23:22，`FileVersion = 1.5.0`，
-  SHA256 `BD83DC1AB1E97E3D6D2B34AFCEFF0D65393ABC5DF2D37A0C16D1F99357D54830`。
+  - 31 `run_child` 的 `CloseHandle(child_job)` 换空操作 →
+    `child_job_close_kills_grandchildren_after_parent_exits` FAILED（孙进程活下来）
+  - 32 `exec_job` 去掉 `SILENT_BREAKAWAY_OK` → `child_is_bound_to_kill_on_close_job`
+    的绑定前断言 FAILED（`left: 1`）
+- 超时清理路径实测：`ping -n 20 127.0.0.1` + `timeout_ms=800` → `timed_out=true`，
+  0.83s 返回，临时打点确认 `killed_by_job=true`（真走 Job，不是回落 taskkill）。
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,479,796 字节，
+  2026-12-06 00:22，`FileVersion = 1.5.0`，
+  SHA256 `390F5D644707B8C8BEB55DAD1C3FB3D8D551A68CFD1B9C349D53C62CF55F4ED3`。
   历次：`4C4FC085…B8CDE64CB`（ACL 前）→ `49B670D4…CE3E814D`（ACL）→
   `A3B33652…7EC043071`（作业 ID）→ `B5CCCB40…379A10D5`（doctor）→
-  `00DE6A3B…112EEBFA`（管道抢注）→ `A0EFD460…56F0C2`（jobs 修剪）→ 本次。
+  `00DE6A3B…112EEBFA`（管道抢注）→ `A0EFD460…56F0C2`（jobs 修剪）→
+  `BD83DC1A…57D54830`（特权判据）→ 本次。
 
 ## 未决问题
 
@@ -304,9 +364,9 @@ project.yaml                current_task / handoff / last_reconciled
   `claim_and_delete` 抢占、一次性消费这几件事，只在单测与集成测试里跑过，
   没在真实 DACL 下验证。**这一轮没做成的原因已查明**：中继目录的 exe 对非提权
   会话不可执行，请求根本没发出去，`pending\` 自然不存在。ACL 修复部署后重试。
-- **运维三条未做**：`pending\` 无 TTL 定期清扫（只在访问时清）、`events.jsonl`
-  2MB 轮转会覆盖 `.1`（审计证据最多留两代）、超时杀进程树降级会留 SYSTEM 孤儿
-  进程（建议 Job Object）。`protocol.rs` 仍无 fuzz 目标。
+- **运维三条里已修两条**：`events.jsonl` 两代轮转（已改代数链，23:20）、超时杀进程树
+  留 SYSTEM 孤儿（已改作业对象，00:25）。剩下 `pending\` 无 TTL 定期清扫（只在访问时
+  清）。`protocol.rs` 仍无 fuzz 目标。
 - **提交用了 `--no-verify`**：`dc55c36` 提交时 `CURRENT` 还指向已完成的
   `l2c-session-end-write`（scope 仅 `docs/, scripts/`）。本文件落地后，
   后续提交通道恢复正常。
@@ -474,3 +534,25 @@ release 2,477,945 字节，SHA256 `BD83DC1A…57D54830`；`exec whoami` 仍为 S
 一处自我纠正：第一版给 `rotate_chain` 加了「先删最旧」的 `remove_file`，想让测试
 咬住它 —— 造出 `.5` 才发现链尾根本由 rename 覆盖，那行是死代码。删掉它，测试也
 照样能通过，改用「链循环改空」做变异才真红。
+
+### 2026-12-06 00:25
+
+超时杀树改走作业对象。改动：`src/winapi_raw.rs`（`TerminateJobObject`、
+`JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`）、`src/exec.rs`（`exec_job` 加标志、
+`create_child_job`、`bind_child_to_jobs`、超时分支重写、返回前 `CloseHandle`、
+`spawn_background_builder` 显式绑定 + 2 测试 + 既有测试补 1 段断言）、
+`CHANGELOG.md`（Fixed +2）、`README.md`（`timeout_ms` 注释、进程树生命周期两段、
+事件表）、`docs/测试说明.md`（238 个、exec 42、变异 31–32）、本文件。
+
+验证：238 passed / 0 failed；clippy 零告警；变异 31、32 真红并还原（含 touch）；
+release 2,479,796 字节，SHA256 `390F5D64…55F4ED3`。
+
+两个真缺陷、一处假绿：
+1. 主缺陷是 handoff 里挂着的「超时杀树可能留 SYSTEM 孤儿」。
+2. 改主缺陷时新增 `SILENT_BREAKAWAY_OK`，顺手挖出后台作业从此**不再自动继承全局
+    Job**（`spawn_background_builder` 没显式绑定），等于把「中继一死、后台作业连带
+   清掉」的保护改没了。这条是靠「这个标志会让哪些已依赖继承的地方失效」逐点回查
+   找到的，不是测试报出来的。
+3. `child_job_close_kills_grandchildren_after_parent_exits` 第一版假绿：`start "" /b`
+   带引号路径在本机报 filename syntax 错，孙进程压根没起来。补 `inner-started` 标记
+   断言才排除。

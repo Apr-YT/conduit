@@ -414,6 +414,11 @@ fn spawn_background_builder(mut builder: Command) -> Result<String, String> {
     let mut child = builder
         .spawn()
         .map_err(|e| format!("启动后台作业失败: {e}"))?;
+    // 必须显式绑定全局 Job：全局 Job 开了 SILENT_BREAKAWAY_OK 之后，
+    // 子进程**默认不再继承**它，不绑定就等于后台作业彻底脱离级联保护 ——
+    // 中继被杀时这些作业会带着 SYSTEM 身份继续留在机器上。
+    // 后台作业不进「每条命令一个」的 Job：那个 Job 在命令结束时关句柄就会连坐杀掉成员。
+    bind_child_to_job(&child);
     let pid = child.id();
     let status_path = dir.join(format!("{id}.json"));
     let record = serde_json::json!({
@@ -959,7 +964,14 @@ fn exec_job() -> Option<winapi_raw::HANDLE> {
             return None;
         }
         let mut info = winapi_raw::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = winapi_raw::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // 两个标志一起设：
+        // - KILL_ON_JOB_CLOSE：中继进程无论怎么死，内核连带清掉成员（级联保证）
+        // - SILENT_BREAKAWAY_OK：子进程**默认不继承**本 Job，从而能被 assign 到
+        //   「每条命令独立」的 Job 里去（见 create_child_job 的说明）。
+        //   代价是 assign 失败时子进程落在两套 Job 之外，所以 bind_child_to_jobs
+        //   在 assign 失败后会显式回落到本 Job。
+        info.BasicLimitInformation.LimitFlags = winapi_raw::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | winapi_raw::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
         let ok = winapi_raw::SetInformationJobObject(
             job,
             winapi_raw::JobObjectExtendedLimitInformation,
@@ -1001,6 +1013,58 @@ fn bind_child_to_job(child: &std::process::Child) {
     }
 }
 
+/// 为**这条命令**单独建一个 Job。
+///
+/// 为什么不能直接用全局 Job 做超时清理：全局 Job 里有本进程，`TerminateJobObject`
+/// 会把中继自己一起杀掉。所以清理必须针对一个只装这条命令进程树的 Job。
+///
+/// 为什么值得多这一层：`taskkill /PID … /T /F` 走的是进程树的父子链接 ——
+/// 中间某一环先退出（`cmd /c` 把活儿交给子进程后自己先死）、或子进程用
+/// `CREATE_BREAKAWAY_FROM_JOB`/`DETACHED_PROCESS` 脱开，树就断了，剩下的进程杀不到，
+/// 而它们带着 SYSTEM 身份继续跑。Job 成员身份是内核记的，与父子链无关。
+///
+/// 返回 `None` 表示这层不可用（Win7 或不支持多 Job），此时超时仍走 `taskkill /T`。
+fn create_child_job() -> Option<winapi_raw::HANDLE> {
+    unsafe {
+        let job = winapi_raw::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info = winapi_raw::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // 关句柄时清掉还在跑的成员：命令已经返回，它的后代不该继续以 SYSTEM 跑下去。
+        info.BasicLimitInformation.LimitFlags = winapi_raw::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = winapi_raw::SetInformationJobObject(
+            job,
+            winapi_raw::JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<winapi_raw::JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            winapi_raw::CloseHandle(job);
+            return None;
+        }
+        Some(job)
+    }
+}
+
+/// 把子进程挂进「这条命令的 Job」；这一层失败就回落到全局 Job，
+/// 保证「assign 失败 → 完全没有保护」这个最坏情形不会发生。
+fn bind_child_to_jobs(child: &std::process::Child, child_job: Option<winapi_raw::HANDLE>) {
+    let ph = child.as_raw_handle() as winapi_raw::HANDLE;
+    if let Some(job) = child_job {
+        if unsafe { winapi_raw::AssignProcessToJobObject(job, ph) } != 0 {
+            return;
+        }
+        common::log_event(serde_json::json!({
+            "type": "child_job_assign_failed",
+            "pid": child.id(),
+            "os_error": std::io::Error::last_os_error().raw_os_error(),
+            "fallback": "global_job",
+        }));
+    }
+    bind_child_to_job(child);
+}
+
 /// spawn 子进程、读取 stdout/stderr、轮询退出状态并在超时时杀进程
 fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
     let start = Instant::now();
@@ -1019,7 +1083,8 @@ fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
 
     // 取出 stdout/stderr 管道，交给读取线程（各自截断至 OUTPUT_LIMIT）
     // 尽早绑定 Job：越晚 assign，越可能漏掉它已经 fork 出去的孙进程
-    bind_child_to_job(&child);
+    let child_job = create_child_job();
+    bind_child_to_jobs(&child, child_job);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1036,26 +1101,35 @@ fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
             Ok(Some(s)) => break s,
             Ok(None) => {
                 if start.elapsed().as_millis() as u64 >= timeout_ms {
-                    // 杀整棵进程树：child.kill() 只杀 cmd 外壳，其子进程（ping 等）会残留
-                    // 至自然结束（实测 2s 超时要 5s 才返回）。taskkill /T 递归终止全部后代。
+                    // 先走 Job：内核按成员身份终止，不依赖父子链。
+                    // `cmd /c` 常把活儿交给子进程后自己先退出，或子进程主动脱离 Job；
+                    // 那些情况下 `taskkill /T` 递归不到，剩下的进程会带着 SYSTEM
+                    // 身份一直跑下去。
                     let pid = child.id();
-                    let kill_out = Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/T", "/F"])
-                        .output();
-                    let kill_ok = matches!(&kill_out, Ok(o) if o.status.success());
-                    if !kill_ok {
-                        // 兜底：至少杀掉直接子进程。两路都失败时下面的 wait() 可能阻塞，
-                        // 但必须有事件留痕，否则「超时了却杀不掉」在日志里完全不可见。
-                        let _ = child.kill();
-                        common::log_event(serde_json::json!({
-                            "ts": common::now_str(),
-                            "type": "taskkill_failed",
-                            "pid": pid,
-                            "error": match &kill_out {
-                                Ok(o) => format!("exit={:?}", o.status.code()),
-                                Err(e) => e.to_string(),
-                            },
-                        }));
+                    let killed_by_job = match child_job {
+                        Some(job) => (unsafe { winapi_raw::TerminateJobObject(job, 1) }) != 0,
+                        None => false,
+                    };
+                    if !killed_by_job {
+                        let kill_out = Command::new("taskkill")
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .output();
+                        let kill_ok = matches!(&kill_out, Ok(o) if o.status.success());
+                        if !kill_ok {
+                            // 兜底：至少杀掉直接子进程。两路都失败时下面的 wait() 可能阻塞，
+                            // 但必须有事件留痕，否则「超时了却杀不掉」在日志里完全不可见。
+                            let _ = child.kill();
+                            common::log_event(serde_json::json!({
+                                "ts": common::now_str(),
+                                "type": "taskkill_failed",
+                                "pid": pid,
+                                "path": "job+taskkill",
+                                "error": match &kill_out {
+                                    Ok(o) => format!("exit={:?}", o.status.code()),
+                                    Err(e) => e.to_string(),
+                                },
+                            }));
+                        }
                     }
                     timed_out = true;
 
@@ -1121,6 +1195,15 @@ fn run_child(mut builder: Command, timeout_ms: u64) -> ExecResult {
             "stderr_preview": truncate_utf8(&stderr, 200),
             "timestamp": chrono::Utc::now().to_rfc3339()
         }));
+    }
+
+    // 关掉这条命令的 Job：KILL_ON_JOB_CLOSE 会顺带清掉命令返回后仍在跑的成员。
+    // 这正是要的语义 —— 命令结束了，它的后代不该继续以 SYSTEM 跑下去。
+    // 后台作业（`Conduit job`）不走这里，那条路径本来就是长期运行的。
+    if let Some(job) = child_job {
+        unsafe {
+            winapi_raw::CloseHandle(job);
+        }
     }
 
     ExecResult {
@@ -1394,7 +1477,8 @@ fn encode_script(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_cmd_meta, new_job_id, privilege_enable_ok, prune_jobs, run_argv, run_command,
+        escape_cmd_meta, new_job_id, privilege_enable_ok, prune_jobs, run_argv, run_child,
+        run_command,
         run_script_file_in, truncate_utf8, writable_cwd, writable_program_dir,
     };
     use std::os::windows::io::AsRawHandle;
@@ -1447,6 +1531,25 @@ mod tests {
         c.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut child = c.spawn().expect("起子进程失败");
+
+        // 绑定之前：全局 Job 开了 SILENT_BREAKAWAY_OK，子进程**默认不继承**它。
+        // 这条断言锁住「必须显式绑定」这个前提 —— 一旦有人以为继承是自动的、
+        // 从而省掉某个 spawn 点的 bind 调用，那个点的子进程就是孤儿。
+        let mut before: i32 = 0;
+        let ok_before = unsafe {
+            crate::winapi_raw::IsProcessInJob(
+                child.as_raw_handle() as crate::winapi_raw::HANDLE,
+                job,
+                &mut before,
+            )
+        };
+        assert!(ok_before != 0, "IsProcessInJob 调用失败");
+        assert_eq!(
+            before, 0,
+            "子进程在 spawn 时就已经在全局 Job 里 —— SILENT_BREAKAWAY_OK 没生效，\
+             本应显式绑定才进 Job"
+        );
+
         super::bind_child_to_job(&child);
 
         let mut in_job: i32 = 0;
@@ -1837,6 +1940,95 @@ mod tests {
                 "System32 不得被判为可写 cwd"
             );
         }
+    }
+
+    // ================= 超时：进程树必须被清干净 =================
+
+    #[test]
+    fn child_job_close_kills_grandchildren_after_parent_exits() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        // 构造一棵「父进程立刻退出、孙进程继续跑」的树：
+        //   cmd /C outer.bat  →  写完 started 标记就退出
+        //     └ start /b inner.bat  →  ping 约 5 秒后写 finished 标记
+        // 父进程一退，父子链就断了，`taskkill /T` 再也递归不到孙进程。
+        // 只有 Job 成员身份（内核记的，与父子链无关）能清掉它。
+        let dir = std::env::temp_dir().join(format!("CONDUIT-jobtree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let started = dir.join("started.txt");
+        let finished = dir.join("finished.txt");
+        let inner_started = dir.join("inner-started.txt");
+        let outer = dir.join("outer.bat");
+        let inner = dir.join("inner.bat");
+
+        // inner.bat 一启动就先落 inner-started，用来证明「孙进程确实执行到了」，
+        // 避免「内层没跑起来」被误读成「孙进程被杀掉了」。
+        std::fs::write(
+            &inner,
+            "@echo off\r\necho x > \"%~2\"\r\nping -n 6 127.0.0.1 >nul\r\necho x > \"%~1\"\r\n",
+        )
+        .expect("写 inner.bat");
+        std::fs::write(
+            &outer,
+            // ⚠ 这里的 `%~3`/`%~2`/`%~4` 刻意不加引号：本机实测
+            // `start "" /b "带引号的程序路径"` 会报
+            // "The filename, directory name, or volume label syntax is incorrect"
+            // （空标题 + /b + 引号串的组合被 start 误解析），去掉引号才正常。
+            // 临时目录路径本身不含空格，够用。
+            "@echo off\r\necho x > \"%~1\"\r\nstart \"\" /b %~3 %~2 %~4\r\n",
+        )
+        .expect("写 outer.bat");
+
+        let mut builder = Command::new("cmd");
+        builder
+            .arg("/C")
+            .arg(&outer)
+            .arg(&started)
+            .arg(&finished)
+            .arg(&inner)
+            .arg(&inner_started);
+
+        let r = run_child(builder, 10_000);
+        assert!(!r.timed_out, "父进程应当立刻退出，不该走到超时分支");
+
+        // 先确认孙进程真的启动过，否则「finished 不存在」可能只是因为压根没跑
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !inner_started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            inner_started.exists(),
+            "孙进程没有执行到自己的第一条语句，用例前提不成立（started={}）",
+            started.exists()
+        );
+
+        // 孙进程本来要跑约 5 秒才写 finished。正常路径下它已经被 Job 清掉，
+        // 等 7 秒也看不到 finished；如果 Job 没生效，5 秒后就能看到 → 用例红。
+        std::thread::sleep(Duration::from_secs(7));
+        assert!(
+            !finished.exists(),
+            "孙进程活下来了：父进程退出后脱离子进程链的后代没有被作业 Job 清掉"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_returns_promptly_instead_of_waiting_for_natural_exit() {
+        // ping -n 20 ≈ 19 秒。若超时清理失效（Job 和 taskkill 都没生效），
+        // `child.wait()` 会一直等到 ping 自己结束，这个用例就会超 5 秒。
+        // 反向证明：命令一旦判定超时，它的进程树必须立刻被清掉。
+        let start = std::time::Instant::now();
+        let r = run_command("ping -n 20 127.0.0.1", None, 800);
+        let elapsed = start.elapsed();
+
+        assert!(r.timed_out, "800ms 超时应当被判定为超时");
+        assert!(
+            elapsed < std::time::Duration::from_secs(6),
+            "超时后必须立刻返回，实测耗时 {elapsed:?} —— 说明进程树没被清掉，wait 在等它自然结束"
+        );
     }
 
     // ================= 特权启用判据 =================

@@ -421,6 +421,13 @@ extern "system" {
 // join/wait 都做不到（进程被杀时应用层没有执行机会）。
 pub const JobObjectExtendedLimitInformation: i32 = 9;
 pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+/// 子进程默认**不**继承父的 Job 成员身份。
+///
+/// 全局 Job（含中继自身）开着这一位，才能把子进程 assign 到「每条命令独立」的
+/// Job 里去 —— 否则子进程一出生就已经是全局 Job 成员，再 assign 到另一个不相交的
+/// Job 会返回 ACCESS_DENIED。代价是 assign 失败时它不在任何 Job 里，所以失败路径
+/// 必须显式回落到全局 Job（见 `exec::bind_child_to_jobs` 末尾的 `bind_child_to_job`）。
+pub const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x0000_1000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -468,6 +475,13 @@ extern "system" {
         cbJobObjectInformationLength: u32,
     ) -> BOOL;
     pub fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
+
+    /// 终止 Job 内**当前所有**成员进程（内核枚举，不依赖父子树关系）。
+    ///
+    /// 与 `taskkill /T /F` 的差别在这里：`taskkill` 走的是进程树的父子链接，
+    /// 一旦中间某一环已退出、或子进程用 `CREATE_BREAKAWAY_FROM_JOB` 之类的方式
+    /// 脱开，树就断了，后面的进程杀不到；Job 成员身份是内核记的，不受这些影响。
+    pub fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) -> BOOL;
     pub fn GetCurrentProcess() -> HANDLE;
     /// 只有测试会调（断言子进程确实被塞进了 Job），非测试构建下未使用。
     #[cfg_attr(not(test), allow(dead_code))]

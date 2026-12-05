@@ -5,7 +5,7 @@ vcs: git
 verify: cargo test --release --target x86_64-pc-windows-gnu
 status: active
 memory_version: L2
-last_reconciled: 2026-12-05
+last_reconciled: 2026-12-06
 current_task: l3-security-hardening
 handoff: docs/handoff/l3-security-hardening.md
 config_paths: ".cargo/config.toml"
