@@ -1,7 +1,8 @@
 # l3-security-hardening
 
-> 状态：进行中（帧层已抽出并在 WSL 上跑通 fuzz；`explain` 校验与 `policy-check` 已部署）
-> 更新：2026-12-06 04:05
+> 状态：进行中（帧层已抽出并在 WSL 上跑通 fuzz；`explain` 校验与 `policy-check` 已部署；
+> 格式检查已并入 `scripts\test.ps1`）
+> 更新：2026-12-06 04:42
 
 ## 当前目标
 
@@ -1009,3 +1010,26 @@ bin crate 里必须标 cfg，否则每条发布构建都会多一条警告。
 未动：`docs/audit/*` 里的行号引用（`server.rs:573`、`policy.rs:425-443` 等）保持原样。
 那些是当时的审计快照，改行号反而失真；现行文档（本文件、`docs/测试说明.md`）
 已经改为按函数名引用，格式化不会再让它们失效。
+
+### 2026-12-06 04:42
+
+变更：`scripts\test.ps1`、`CHANGELOG.md`、本文件。
+
+实情：上一节把全仓库格式收敛了，但检查仍靠人记得去跑。现在 `scripts\test.ps1`
+每次先执行 `cargo fmt --check`，再用 `rustfmt --edition 2021 --check` 覆盖不在
+workspace 里的 `fuzz/fuzz_targets/framing.rs`；格式不合规整体 `exit 1`，人类报告
+多一行「格式」，`-Json` 多 `Fmt` / `FmtFiles` 两个字段。缺 rustfmt 组件记
+「跳过」（`skip`），`-SkipFmt` 记 `off`，两者都不算失败。
+
+验证（机器填）：
+- 干净态：`247 passed / 0 failed`，`格式: 通过（rustfmt）`，exit 0
+- 变异（`framing.rs` 的 `= 4;` 改成 `=   4;`）：报告列出
+  `D:\compile\Conduit\src\framing.rs`、`结论: 测试通过，但格式不合规`、exit 1；
+  还原后 `cargo fmt --check` 零差异
+- `-SkipFmt`：`格式: 跳过（-SkipFmt）`，exit 0
+- `-Json`：`"Fmt": "ok"`、`"FmtFiles": []`
+
+未验证：`rustfmt not installed` 那条分支没有实测（组件已装，无法轻易复现该输出），
+只是按 `cargo fmt` 的错误文本判定的。
+
+未部署：本轮只改脚本与文档，`src/` 无改动，产物与已部署版一致。

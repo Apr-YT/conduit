@@ -19,7 +19,10 @@ param(
     [string]$Target = "auto",
 
     # 结构化输出（便于 CI/自动化消费）
-    [switch]$Json
+    [switch]$Json,
+
+    # 跳过 rustfmt 检查（默认会跑；格式不合规算失败）
+    [switch]$SkipFmt
 )
 
 $ErrorActionPreference = "Continue"
@@ -44,6 +47,53 @@ if ($Target -ne "auto") {
 }
 if ($Filter) {
     $cargoArgs += @($Filter)
+}
+
+# ------------------------------------------------------------
+# 格式检查：先跑 rustfmt，别把「测试全绿」当成一切正常
+# ------------------------------------------------------------
+# 2026-12-06 之前 rustfmt 组件根本没装，`cargo fmt --check` 一直直接报错，
+# 153 处格式差异因此长期没人发现。这一步把它并入测试流程。
+# 工具链缺 rustfmt 组件时记为「跳过」而不是失败：工具不全不等于代码不合规。
+$fmtState = if ($SkipFmt) { "off" } else { "skip" }
+$fmtFiles = New-Object System.Collections.ArrayList
+if (-not $SkipFmt) {
+    Push-Location $repoRoot
+    try {
+        $fmtOut = & $cargo fmt --check 2>&1 | ForEach-Object { $_.ToString() }
+        $fmtCode = $LASTEXITCODE
+
+        # fuzz crate 不在 workspace 里，`cargo fmt` 覆盖不到，单独用 rustfmt 查
+        $fuzzTarget = Join-Path $repoRoot "fuzz\fuzz_targets\framing.rs"
+        if ((Test-Path $fuzzTarget) -and $fmtCode -eq 0) {
+            $rustfmt = Get-ToolPath "rustfmt.exe"
+            if ($rustfmt) {
+                $fuzzOut = & $rustfmt --edition 2021 --check $fuzzTarget 2>&1 |
+                    ForEach-Object { $_.ToString() }
+                if ($LASTEXITCODE -ne 0) {
+                    $fmtCode = 1
+                    $fmtOut = @($fmtOut) + @($fuzzOut)
+                }
+            }
+        }
+    } finally {
+        Pop-Location
+    }
+
+    if ($fmtCode -eq 0) {
+        $fmtState = "ok"
+    } elseif (($fmtOut -join "`n") -match "not installed") {
+        $fmtState = "skip"
+    } else {
+        $fmtState = "fail"
+        foreach ($line in $fmtOut) {
+            if ($line -match "^Diff in (.+?):\d+:") {
+                $p = $Matches[1] -replace '^\\\\\?\\', ''
+                if (-not $fmtFiles.Contains($p)) { [void]$fmtFiles.Add($p) }
+            }
+        }
+        if ($fmtFiles.Count -eq 0) { [void]$fmtFiles.Add("（rustfmt 输出无法解析，见上方日志）") }
+    }
 }
 
 if (-not $Json) {
@@ -110,6 +160,8 @@ if ($Json) {
         ExitCode   = $exitCode
         Failures   = $failNames
         Skips      = $skipNotes
+        Fmt        = $fmtState
+        FmtFiles   = $fmtFiles
         Environment = [pscustomobject]@{
             Admin        = $isAdmin
             ServiceState = $svc.State
@@ -117,7 +169,7 @@ if ($Json) {
             TargetDir    = $env:CARGO_TARGET_DIR
         }
     } | ConvertTo-Json -Depth 5
-    if ($exitCode -ne 0) { exit 1 } else { exit 0 }
+    if ($exitCode -ne 0 -or $fmtState -eq "fail") { exit 1 } else { exit 0 }
 }
 
 # ------------------------------------------------------------
@@ -132,6 +184,19 @@ if ($failed -gt 0) {
     Write-Host ("  失败      : {0}" -f $failed) -ForegroundColor Green
 }
 Write-Host ("  忽略      : {0}" -f $ignored) -ForegroundColor DarkGray
+$fmtColor = switch ($fmtState) {
+    "ok" { "Green" }
+    "skip" { "Yellow" }
+    "off" { "DarkGray" }
+    default { "Red" }
+}
+$fmtText = switch ($fmtState) {
+    "ok" { "通过（rustfmt）" }
+    "skip" { "跳过（工具链未安装 rustfmt）" }
+    "off" { "跳过（-SkipFmt）" }
+    default { "不合规（$($fmtFiles.Count) 个文件，运行 cargo fmt 修正）" }
+}
+Write-Host ("  格式      : {0}" -f $fmtText) -ForegroundColor $fmtColor
 Write-Host ("  环境跳过  : {0}" -f $skipNotes.Count) -ForegroundColor Yellow
 
 if ($failNames.Count -gt 0) {
@@ -163,11 +228,20 @@ if ($svc.Exists) {
 }
 foreach ($n in $notCovered) { Write-Host "  - $n" -ForegroundColor DarkGray }
 
+if ($fmtFiles.Count -gt 0) {
+    Write-Host ""
+    Write-Host "格式不合规的文件:" -ForegroundColor Red
+    foreach ($f in $fmtFiles) { Write-Host "  - $f" -ForegroundColor Red }
+}
+
 Write-Host ""
-if ($exitCode -eq 0) {
-    Write-Host "结论: 测试通过（失败 $failed，忽略 $ignored，环境跳过 $($skipNotes.Count)）。" -ForegroundColor Green
-    exit 0
-} else {
+if ($exitCode -ne 0) {
     Write-Host "结论: 测试失败（exit=$exitCode）。" -ForegroundColor Red
     exit 1
 }
+if ($fmtState -eq "fail") {
+    Write-Host "结论: 测试通过，但格式不合规（exit=0）。" -ForegroundColor Red
+    exit 1
+}
+Write-Host "结论: 测试通过（失败 $failed，忽略 $ignored，环境跳过 $($skipNotes.Count)）。" -ForegroundColor Green
+exit 0

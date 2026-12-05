@@ -98,6 +98,14 @@
 
 ### Changed
 
+- **`scripts\test.ps1` 把格式检查并入测试流程。** 这一轮才发现 `rustfmt` 组件
+  从来没装，`cargo fmt --check` 一直直接报错，153 处格式差异长期没人看见 ——
+  「靠人记得去跑」的检查等于没有。现在每次跑测试先执行 `cargo fmt --check`，
+  再单独用 `rustfmt --check` 覆盖不在 workspace 里的 fuzz target；格式不合规整体
+  `exit 1`，人类报告与 `-Json` 都带结论（`Fmt` / `FmtFiles`）。工具链缺 rustfmt
+  时记「跳过」而不是失败，避免把工具不全误报成代码不规范；`-SkipFmt` 留给需要
+  秒过的场景。
+
 - **Windows 专属依赖移入 `[target.'cfg(windows)'.dependencies]`，并新增 `[lib]` 只暴露帧层。**
   目的是让 `cargo build --lib` 能在 Linux 上编译，从而用 libFuzzer + ASAN 覆盖帧层
   （`x86_64-pc-windows-gnu` 没有可用的 ASAN 运行时，Windows 上这条路走不通）。
