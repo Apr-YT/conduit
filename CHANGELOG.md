@@ -7,6 +7,13 @@
 
 ### Added
 
+- **`scripts\policy-check.ps1`：表驱动断言部署策略。** 每行 `{Name, Args, Expect}`，
+  逐条跑 `explain` 并对输出正则断言，任一失配 `exit 1`。起因是同一天凭肉眼读
+  `explain` 输出，把 `cmd /c winget install …` 的 `deny` 误记成 `confirm` 生效。
+  首版六条覆盖三开关边界（shell-host、包管理器 confirm、未知程序 confirm(default)、
+  allow 规则、`--shell`）。断言只匹配 ASCII 的 `decision + (reason)`，不碰中文标签。
+  注意：脚本自身必须是纯 ASCII，否则 `powershell -File` 解析失败且不留日志。
+
 - **`pending\` 的待确认请求按 TTL 自动清扫。** 以前只有访问时才顺手清，长期没人
   处理的请求会一直躺在盘上 —— 而 `<id>.req.json` 里存着**命令原文与 cwd**，
   等于把「这台机器上跑过什么」永久留在盘上，确认列表也越来越长。
@@ -103,6 +110,14 @@
   参数。下游调用点只有 `server.rs` 与 `main.rs`，已同步。
 
 ### Fixed
+
+- **`explain` 把整条命令当成一个 program，静默给出假结论。**
+  `Conduit explain "winget install 7zip.7zip"` 里那串被当作 program 名：没有规则命中、
+  也没有内置拦截，于是落到 `default` 并正常输出 —— 看起来像「规则没生效」，实际是
+  传参方式错。这次误判让人一路查到 `Policy::evaluate`、`matches`、`program_eq`
+  和策略快照，全是冤枉路。现在未带 `--shell` 且只有一个 token、含空格、又不像
+  程序路径（绝对/UNC/相对路径，或带 `.exe`/`.cmd`/`.bat` 后缀）时报错，提示用
+  `--shell` 或分开传参。`C:\Program Files\App\app.exe` 这类合法带空格路径不误伤。
 
 - **`enable_privilege` 把「返回 TRUE 但特权没启用」当成成功，失败也不留痕。**
   `AdjustTokenPrivileges` 在 token 里没有该特权时**返回 TRUE**，只把 `GetLastError`

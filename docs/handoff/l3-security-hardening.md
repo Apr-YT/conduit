@@ -1,7 +1,7 @@
 # l3-security-hardening
 
-> 状态：进行中（代码、文档、部署均已完成；真机 confirm 通道已跑通并通过验收）
-> 更新：2026-12-06 02:25
+> 状态：进行中（`explain` 校验与 `policy-check` 已落地并验证；这版尚未部署）
+> 更新：2026-12-06 02:35
 
 ## 当前目标
 
@@ -449,6 +449,36 @@ fuzz target 需要一个 lib 依赖（要先拆 `src/lib.rs`）。这一轮先�
 - 改完 `sc stop/start Conduit`；`doctor` 全绿（`默认=confirm 规则=67`）；
   `exec -- whoami` 仍返回 `nt authority\system`。
 
+## `explain` 的误用校验与 `policy-check`（2026-12-06 02:35 已完成）
+
+上一节末尾那条「运维陷阱」这轮修掉了，因为它是这一整轮唯一一次**我被工具骗了**：
+把整条命令当一个 token 传，拿到 `allow/confirm (default)`，随后一路排查到
+`Policy::evaluate`、`matches`、`program_eq`、`rules.d` 快照，结论都是「没问题」，
+最后才发现是传参方式错。给出错误解释比不解释更有害。
+
+**判据**（`looks_like_command_line`，放在 `src/main.rs` 的 `explain_command` 之前）：
+未带 `--shell`、`rest` 只有一个 token、含空格、不以引号开头、不呈现绝对/UNC/相对
+路径形态（`:\`、`\\`、`/`、`.\` 开头）、不以 `.exe`/`.cmd`/`.bat` 结尾 → 报错并要求
+改用 `--shell` 或分开传参。最后两条是为了不误伤 `C:\Program Files\App\app.exe`
+这类合法带空格路径（实测的第三条路径就是它）。
+
+**`scripts\policy-check.ps1`**：表驱动，每行 `{Name, Args(tokens), Expect(regex)}`，
+逐条跑 `explain` 并对输出正则断言，任一失配 `exit 1`。首版六条覆盖三开关的边界：
+`cmd /c …`→`deny(builtin:shell-host)`、`powershell …`→`deny(builtin:shell-host)`、
+`winget install`→`confirm(rule:confirm-dev-winget)`、`notepad.exe`→`confirm(default)`、
+`whoami`→`allow(rule:allow-dev-whoami)`、`--shell`→`confirm(default:shell-confirm)`。
+断言只匹配 ASCII 的 `decision + (reason)` 部分，不碰中文标签（控制台码页一变中文就会变）。
+
+**验证**：
+- 三条路径：整串单 token → 报错（exit 1）；分 token → `confirm (rule:confirm-dev-winget)`；
+  带空格合法路径 → 正常解释到 `confirm (default)`，不报错。
+- 变异 37：把 `if !token.contains(' ')` 改成 `if true` →
+  `assertion failed: looks_like_command_line("winget install 7zip.7zip")`，真红后还原。
+- `policy-check.ps1` 的负验证是首版自己出的：期望正则少写了一个空格（实际输出
+  `deny  (…)` 是双空格），6/6 FAIL、exit 1 —— 正是这类「看起来对、其实没断言上」的
+  静默错误，脚本第一次跑就抓到了自己的。修正后 6/6 PASS、0.4s。
+- `246 → 247 passed`，clippy 零告警。
+
 ## 变更文件
 
 ```
@@ -500,14 +530,19 @@ CHANGELOG.md（01:55）        Fixed：帧体按声明长度预分配（含 4 �
 docs/handoff/l3-security-hardening.md  本文件
 docs/handoff/CURRENT        指向本任务
 project.yaml                current_task / handoff / last_reconciled
+src/main.rs（02:35）        looks_like_command_line + explain_command 拒绝校验；main +1 测试
+scripts/policy-check.ps1（02:35） 表驱动策略断言，六条，失配 exit 1
+docs/测试说明.md（02:35）   247 个测试、main 1→2、变异 37
+CHANGELOG.md（02:35）        Fixed：explain 整串传参静默误判；Added：scripts/policy-check.ps1
 ```
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**246 passed / 0 failed**
-  （2026-12-06 02:00 全量复跑；consent 19 条、protocol 44 条）。
+- `cargo test --target x86_64-pc-windows-gnu`：**247 passed / 0 failed**
+  （2026-12-06 02:35 全量复跑；consent 19 条、protocol 44 条、main 2 条）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
-- 变异验证二十处（17–36），均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
+- `pwsh -File scripts\policy-check.ps1`：6 cases / 0 failed / 0.4s，exit 0。
+- 变异验证二十一处（17–37），均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
   - 18 `parse_approval` 丢掉 `by` → `approve_then_replay_is_allowed_once` FAILED
   - 19 `VS_FIXEDFILEINFO` 偏移退回 `add(1)/add(2)` → 读到 `1.0.1.5`，断言 FAILED
@@ -533,6 +568,8 @@ project.yaml                current_task / handoff / last_reconciled
   - 35 `deny` 不删已有 `.approved` → `deny_revokes_existing_approval` FAILED
   - 36 `FrameBody::new` 改回按声明长度预分配 → `frame_body_does_not_preallocate_declared_length`
     FAILED（报「预分配了 16777216 字节」）
+  - 37 `looks_like_command_line` 的 `if !token.contains(' ')` 改成 `if true` →
+    `assertion failed: looks_like_command_line("winget install 7zip.7zip")` FAILED
 - 超时清理路径实测：`ping -n 20 127.0.0.1` + `timeout_ms=800` → `timed_out=true`，
   0.83s 返回，临时打点确认 `killed_by_job=true`（真走 Job，不是回落 taskkill）。
 - 部署机实测（这才是真正的验收）：
@@ -588,9 +625,8 @@ project.yaml                current_task / handoff / last_reconciled
    记录。这几条以前在真机上从没出现过。
 2. 若要迁到别的机器，先建信任根：`Conduit trust-publisher <已签名 exe>`，
    否则只能靠 `build_dirs` 白名单，等于「谁写得了那个目录谁就能更新服务」。
-3. `explain` 拒绝疑似整串传入（program 含空格且未带 `--shell` 时报错）。这一轮
-   就因为把 `"winget install 7zip.7zip"` 当一个 token 传，拿到假结果、误判成
-   「confirm 规则失效」。工具给出错误解释比不解释更有害。
+3. 部署 02:35 这版（`explain` 校验）。注意 `update_self` 没有 allow 规则，在
+   `default_decision=confirm` 下会先落一次确认，得在 High 会话里 `approve` 后再重放。
 4. `protocol.rs` 的 fuzz 目标。卡点不是写 target，是前置条件：项目是纯 bin crate，
    fuzz target 需要一个 lib 依赖；本机只有 stable、Windows 上 ASAN 不可用。
    两条可行路径：(a) 拆 `src/lib.rs` 把 `protocol` 暴露成 lib，在 Linux CI 上
@@ -854,8 +890,28 @@ bin crate 里必须标 cfg，否则每条发布构建都会多一条警告。
 
 踩的坑：`explain` 把整串命令当一个 program 时静默返回 default 结论，我第一次
 验证时据此怀疑「confirm 规则在 default=confirm 下失效」，差点写进文档。
-分 token 传才看到真相。这条已记进「下一步」。
+分 token 传才看到真相。这条已在 02:35 修掉（见上文「`explain` 的误用校验与
+`policy-check`」）。
 
 提权过程还踩了一次：带中文注释的 .ps1 在 `powershell -File` 下解析失败
 （`MissingEndParenthesisInMethodCall`，exit 1 且无日志），改成纯 ASCII 脚本后正常。
 以后 UAC 脚本一律不留中文。
+
+### 2026-12-06 02:35
+
+变更：`src/main.rs`（`looks_like_command_line` + `explain_command` 拒绝校验 + 1 测试）、
+`scripts/policy-check.ps1`（新）、`CHANGELOG.md`（Added 1 / Fixed 1）、
+`docs/测试说明.md`（247 个、main 2→3、变异 37）、本文件。
+
+验证（机器填）：
+- `cargo test --target x86_64-pc-windows-gnu` → 退出码 0；结果行
+  `test result: ok. 247 passed; 0 failed`
+- clippy：零告警
+- 变异 37：`if !token.contains(' ')` → `if true`，断言 FAILED，已还原
+- `scripts\policy-check.ps1`：6 cases / 0 failed / 0.4s / exit 0；首版因期望正则
+  少一个空格 6/6 FAIL，说明脚本本身能红
+- `explain` 三条路径：整串报错（exit 1）、分 token 得 `confirm (rule:confirm-dev-winget)`、
+  `C:\Program Files\App\app.exe` 不误伤
+
+待补（人填）：
+- 未部署：服务仍是 `3F45FF0E…FBA72E63`，新版要 `update_self`（会落 confirm，需 High 批准）

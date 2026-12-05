@@ -644,6 +644,37 @@ fn run_as_user_local(argv: &[String], cwd: Option<&str>, capture: bool) -> i32 {
 /// 结论取自 `Policy::explain`，与 `exec`/`run` 走的是同一条判定链，因此
 /// 「explain 说会放行」和「exec 真的执行」不会出现分歧。区别是它不连管道、
 /// 不读令牌、不产生任何副作用，用来在改策略前确认影响范围。
+/// 判断 `explain` 收到的单个 token 看起来更像「一整条命令行」而不是一个程序。
+///
+/// 起因（2026-12-06）：把 `"winget install 7zip.7zip"` 当成一个参数传进来时，
+/// 它被当作 program 名，于是既没有规则命中、也没有内置拦截，静默返回
+/// `confirm (default)`。这种「解释得头头是道但结论错误」比不解释更有害。
+///
+/// 判据刻意保守，只抓最典型的误用：含空格、且不是绝对路径、也不是带解释器后缀的
+/// 可执行文件名（这样 `C:\Program Files\App\app.exe` 这类合法带空格路径不会误伤）。
+fn looks_like_command_line(token: &str) -> bool {
+    if !token.contains(' ') {
+        return false;
+    }
+    let t = token.trim();
+    if t.starts_with('"') || t.starts_with('\'') {
+        return false;
+    }
+    // 绝对路径 / UNC / 相对路径样式，都当作一个合法程序路径
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("\\\\")
+        || lower.starts_with('/')
+        || lower.contains(":\\")
+        || lower.starts_with(".\\")
+    {
+        return false;
+    }
+    if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        return false;
+    }
+    true
+}
+
 fn explain_command(args: &[String]) -> Result<(), String> {
     let on = color_enabled();
     let mut cwd: Option<String> = None;
@@ -675,6 +706,16 @@ fn explain_command(args: &[String]) -> Result<(), String> {
         return Err(
             "用法: Conduit explain [--shell] [--cwd <目录>] [--json] <程序|命令> [参数...]".into(),
         );
+    }
+
+    // 整条命令被当成一个 token 传进来是最常见的误用，而且结果看起来「正常」：
+    // program 名带空格 → 没有规则命中 → 落到 default。直接报错，别给假结论。
+    if !want_shell && rest.len() == 1 && looks_like_command_line(&rest[0]) {
+        return Err(format!(
+            "看不懂 `{}`：它含空格但不像一个程序路径。\n  \
+             如果这是一整条命令，请用 `--shell`；如果是程序加参数，请分开传：`explain <程序> <参数...>`",
+            rest[0]
+        ));
     }
 
     // 先把可能属于 shell 的字符串落成 String，避免 Action 借用临时值
@@ -2453,6 +2494,20 @@ fn print_help(on: bool) {
 #[cfg(test)]
 mod tests {
     use super::parse_since;
+    use super::looks_like_command_line;
+
+    #[test]
+    fn command_line_smell_only_flags_real_command_lines() {
+        // 应该报错：整条命令被当成一个程序名
+        assert!(looks_like_command_line("winget install 7zip.7zip"));
+        assert!(looks_like_command_line("cmd /c dir"));
+        // 不该报错：带空格的合法程序路径 / 带后缀的可执行文件名 / 单段名字
+        assert!(!looks_like_command_line(r"C:\Program Files\App\app.exe"));
+        assert!(!looks_like_command_line(r"\\server\share\tool.exe"));
+        assert!(!looks_like_command_line(r".\tools\my tool.exe"));
+        assert!(!looks_like_command_line("winget"));
+        assert!(!looks_like_command_line(r#""C:\Program Files\App\app.exe""#));
+    }
 
     #[test]
     fn parse_since_accepts_relative_units() {
