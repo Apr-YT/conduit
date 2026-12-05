@@ -161,7 +161,29 @@ fn next_run_id() -> String {
 ///
 /// SDDL 由 `common::pipe_sddl()` 动态构造：基础授权 SYSTEM/Admins/Interactive，
 /// 并追加安装用户 SID（若存在），使以该用户身份运行的智能体进程可无人值守连接。
-fn create_pipe() -> io::Result<winapi_raw::HANDLE> {
+fn create_pipe(first_instance: bool) -> io::Result<winapi_raw::HANDLE> {
+    create_pipe_named(&common::pipe_name(), first_instance)
+}
+
+/// 管道打开模式。
+///
+/// 首个实例带 `FILE_FLAG_FIRST_PIPE_INSTANCE`：这个名字此刻若已被别的进程持有，
+/// `CreateNamedPipeW` 直接失败（`ERROR_ACCESS_DENIED`），把「抢注」变成可见的启动
+/// 错误，而不是让客户端静默连到别人的服务上、把令牌发出去。
+/// 后续实例不能带该标志，否则从第二个并发连接起全部创建失败。
+fn pipe_open_mode(first_instance: bool) -> u32 {
+    let mut mode = winapi_raw::PIPE_ACCESS_DUPLEX;
+    if first_instance {
+        mode |= winapi_raw::FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    mode
+}
+
+/// [`create_pipe`] 的可测试内核：管道名由调用方注入。
+///
+/// 分离原因：测试要用随机名验证首实例语义，不能去碰真实的 `\\.\pipe\Conduit`
+/// （那上面挂着正在运行的服务）。
+fn create_pipe_named(name: &str, first_instance: bool) -> io::Result<winapi_raw::HANDLE> {
     let sddl_w = common::to_wide(&common::pipe_sddl());
     let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
     let converted = unsafe {
@@ -186,13 +208,14 @@ fn create_pipe() -> io::Result<winapi_raw::HANDLE> {
         bInheritHandle: 0,
     };
 
-    let name_w = common::to_wide(&common::pipe_name());
+    let name_w = common::to_wide(name);
     // 优化：增加管道缓冲区大小以提高大输出命令的吞吐量
     const PIPE_BUFFER_SIZE: u32 = 64 * 1024; // 64KB 缓冲区
+    let open_mode = pipe_open_mode(first_instance);
     let handle = unsafe {
         winapi_raw::CreateNamedPipeW(
             name_w.as_ptr(),
-            winapi_raw::PIPE_ACCESS_DUPLEX,
+            open_mode,
             winapi_raw::PIPE_TYPE_BYTE | winapi_raw::PIPE_READMODE_BYTE | winapi_raw::PIPE_WAIT,
             winapi_raw::PIPE_UNLIMITED_INSTANCES,
             PIPE_BUFFER_SIZE, // 输出缓冲区
@@ -208,18 +231,30 @@ fn create_pipe() -> io::Result<winapi_raw::HANDLE> {
     }
 
     if handle == winapi_raw::INVALID_HANDLE_VALUE {
-        return Err(io::Error::other(
-            format!("CreateNamedPipeW 失败, last_err={}", unsafe {
-                winapi_raw::GetLastError()
-            }),
-        ));
+        let err = unsafe { winapi_raw::GetLastError() };
+        if first_instance && err == winapi_raw::ERROR_ACCESS_DENIED {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "管道 {name} 已被其它进程占用（首实例创建被拒, last_err={err}）。\n\
+                     典型原因：低权限进程先建了同名管道抢占名字，客户端连过去会把令牌\n\
+                     交给那个假服务。处置：确认没有可疑进程持有该管道后重启服务"
+                ),
+            ));
+        }
+        return Err(io::Error::other(format!(
+            "CreateNamedPipeW 失败, last_err={err}"
+        )));
     }
     Ok(handle)
 }
 
 /// 接受单个客户端连接，成功后返回封装的 File
-fn accept_one() -> io::Result<File> {
-    let handle = create_pipe()?;
+///
+/// `first_instance` 只对**本进程的第一条管道**为真：它带
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE`，用来把「名字已被占」变成显式失败。
+fn accept_one(first_instance: bool) -> io::Result<File> {
+    let handle = create_pipe(first_instance)?;
     let connected = unsafe { winapi_raw::ConnectNamedPipe(handle, std::ptr::null_mut()) };
     if connected == 0 {
         let err = unsafe { winapi_raw::GetLastError() };
@@ -1248,10 +1283,18 @@ pub fn run_pipe_server_forever() {
         }
     }
     println!("[Conduit] 前台管道服务已启动: {}", common::pipe_name());
+    // 第一条管道带抢注检测：名字若已被别的进程占住，这里就失败并退出，
+    // 而不是安静地接着跑（客户端会连到抢占者那边）。
+    let mut first_instance = true;
     loop {
-        match accept_one() {
+        match accept_one(first_instance) {
             Ok(file) => {
+                first_instance = false;
                 thread::spawn(|| handle_client(file));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                eprintln!("[Conduit][FATAL] {e}");
+                std::process::exit(1);
             }
             Err(e) => {
                 eprintln!("[Conduit] accept 错误: {e}");
@@ -1351,14 +1394,30 @@ pub fn run_pipe_server(stop_event: winapi_raw::HANDLE) -> Result<(), String> {
         }
     });
 
+    let mut first_instance = true;
     loop {
         // 非阻塞轮询 stop 信号
         if unsafe { winapi_raw::WaitForSingleObject(stop_event, 0) } == winapi_raw::WAIT_OBJECT_0 {
             break;
         }
 
-        let handle = match create_pipe() {
-            Ok(h) => h,
+        // 首实例带 FIRST_PIPE_INSTANCE：名字被抢注时立刻失败并拒绝启动，
+        // 让「有人在冒充这个管道」成为一个可见的启动错误。
+        let handle = match create_pipe(first_instance) {
+            Ok(h) => {
+                first_instance = false;
+                h
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                common::log_event(serde_json::json!({
+                    "ts": common::now_str(),
+                    "type": "pipe_name_squatted",
+                    "pipe": common::pipe_name(),
+                    "error": e.to_string(),
+                    "impact": "拒绝启动：客户端可能已把令牌发给抢占者",
+                }));
+                return Err(e.to_string());
+            }
             Err(e) => {
                 eprintln!("[Conduit] create_pipe 错误: {e}");
                 thread::sleep(Duration::from_millis(300));
@@ -1404,6 +1463,53 @@ pub fn run_pipe_server(stop_event: winapi_raw::HANDLE) -> Result<(), String> {
 #[allow(clippy::assertions_on_constants)] // README 记载的数值契约，变更应是有意识决策
 mod tests {
     use super::*;
+
+    // ================= 命名管道首实例（抢注检测） =================
+
+    #[test]
+    fn first_pipe_instance_flag_rejects_existing_name() {
+        // 断言标志位本身：本机测试进程不是 SYSTEM，建同名第二实例会因缺
+        // FILE_CREATE_PIPE_INSTANCE 而失败，光靠行为无法区分「因为标志失败」
+        // 还是「因为权限失败」，所以位断言是唯一能真正咬住这行代码的护栏。
+        assert_ne!(
+            pipe_open_mode(true) & winapi_raw::FILE_FLAG_FIRST_PIPE_INSTANCE,
+            0,
+            "首实例必须带 FILE_FLAG_FIRST_PIPE_INSTANCE，否则抢注无法被发现"
+        );
+        assert_eq!(
+            pipe_open_mode(false) & winapi_raw::FILE_FLAG_FIRST_PIPE_INSTANCE,
+            0,
+            "后继实例不得带该标志，否则从第二个并发连接起全部创建失败"
+        );
+
+        // 用随机名，绝不碰真实 `\\.\pipe\Conduit`（那上面挂着正在运行的服务）
+        let name = format!(r"\\.\pipe\CONDUIT-first-{}", std::process::id());
+
+        let h1 = create_pipe_named(&name, true).expect("首个带 FIRST_PIPE_INSTANCE 的实例应创建成功");
+
+        // 名字已被自己占住，再带 FIRST_PIPE_INSTANCE 必须失败 —— 这正是服务启动时
+        // 用来发现「有人抢注」的信号。
+        let second = create_pipe_named(&name, true);
+        let err = second.expect_err("名字已存在时首实例创建必须失败");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "错误类型必须是 AddrInUse，否则调用方无法区分「被抢注」与「其它失败」: {err}"
+        );
+
+        // 后继实例不带该标志，应能正常创建（服务主循环就是这样一条条建实例的）。
+        // ⚠ 这里必须换一个名字：同名第二实例要求对已有管道有 FILE_CREATE_PIPE_INSTANCE，
+        // 而 `pipe_sddl()` 只给安装用户 RX（不含这一位）—— 于是非 SYSTEM 的测试进程
+        // 建同名第二实例会 ACCESS_DENIED(5)。这正是「安装用户拿到的是只读」的旁证。
+        // 生产里能建，是因为服务进程是 SYSTEM，DACL 给了 F。
+        let other = format!(r"\\.\pipe\CONDUIT-second-{}", std::process::id());
+        let h2 = create_pipe_named(&other, false).expect("不带首实例标志时应能正常创建");
+
+        unsafe {
+            winapi_raw::CloseHandle(h1);
+            winapi_raw::CloseHandle(h2);
+        }
+    }
 
     // ================= ct_eq：恒定时间令牌比较 =================
 

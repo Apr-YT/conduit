@@ -1,7 +1,7 @@
 # l3-security-hardening
 
 > 状态：进行中（代码与文档已完成，部署未做）
-> 更新：2026-12-05 22:20
+> 更新：2026-12-05 22:50
 
 ## 当前目标
 
@@ -78,15 +78,13 @@
 
 ## 还没做的（按价值排）
 
-1. **命名管道没有首实例保护**：`CreateNamedPipeW` 缺 `FILE_FLAG_FIRST_PIPE_INSTANCE`。
-   低权限进程可抢先创建同名管道，客户端可能把令牌发给假服务。改动要区分首实例与
-   后续实例，风险中等，需单独一轮。
-2. **`jobs\` 无上限无清理**：后台作业输出永久堆积，`jobs` 目录只增不减。
-3. **`enable_privilege` 失败不留痕**：只返回 bool，降权链路排障时没有线索。
-4. `pending\` 无 TTL 清扫、`events.jsonl` 两代轮转、超时杀树后可能留 SYSTEM 孤儿
+1. **`jobs\` 无上限无清理**：后台作业输出永久堆积，`jobs` 目录只增不减。
+2. **`enable_privilege` 失败不留痕**：只返回 bool，降权链路排障时没有线索。
+3. `pending\` 无 TTL 清扫、`events.jsonl` 两代轮转、超时杀树后可能留 SYSTEM 孤儿
    （建议 Job Object，代码里已有 Job，但 `taskkill` 路径没走它）。
 
-（原第 1 条「没有 `Conduit doctor`」已在本轮补上，见下节。）
+（原第 1 条「命名管道没有首实例保护」本轮已做，见「管道抢注防护」一节；
+原「没有 `Conduit doctor`」更早已补。）
 
 ## doctor 补的三项（2026-12-05 22:45 已完成）
 
@@ -122,6 +120,49 @@ WARN 旧规则    4 条已收紧的 allow 规则仍在生效（winget/choco/scoo
 两个 FAIL/WARN 都是本机真实的待办（ACL 未重写、旧策略未收），不是误报 ——
 这条自检第一次跑就抓到了之前靠人工反推半天的东西。
 
+## 管道抢注防护（2026-12-05 22:50 已完成）
+
+原实现：`accept_one` 每次 `CreateNamedPipeW(PIPE_UNLIMITED_INSTANCES)`，不带
+`FILE_FLAG_FIRST_PIPE_INSTANCE`；`connect_client` 连上就写令牌，不看对端是谁。
+低权限进程只要在服务启动前建了 `\\.\pipe\Conduit`，客户端就会把一个 SYSTEM 令牌
+交给它 —— 中继本身变成了提权踏板。
+
+两层，缺一层都不够：
+
+1. **服务侧首实例占位**：`create_pipe_named` 首个实例带
+   `FILE_FLAG_FIRST_PIPE_INSTANCE`，名字已被占时 `CreateNamedPipeW` 返回
+   `ERROR_ACCESS_DENIED`，转 `AddrInUse`，`run_pipe_server(_forever)` 记
+   `pipe_name_squatted` 并 `return Err` 拒绝启动。`first_instance` 只在成功后置
+   false，所以不会陷入「失败→重试→再失败」的死循环。
+2. **客户端发送前校验对端**：`protocol::verify_server_process`。先比
+   `service::running_process_id()`（SCM 记录，`install` 已授 `QUERY_STATUS`，
+   普通用户查得到）与 `GetNamedPipeServerProcessId`；不等或服务没跑，才退回
+   `OpenProcess` + `QueryFullProcessImageNameW` 读映像路径，只接受
+   `data_dir\Conduit.exe` 或当前 exe（忽略大小写）。
+
+**为什么不能只按路径校验**：最初就打算只做这一条，实测推翻 —— Medium 完整性下
+`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` 打开 SYSTEM 进程返回
+`拒绝访问 (os error 5)`，只走路径会把所有非提权客户端全断掉，正好砸掉中继存在的
+理由。而抢注者与客户端同用户，`OpenProcess` 打得开，路径校验挡得住。两级判据各管
+一半：PID 比对管正常链路（快、不需打开进程），路径校验管抢注与其他部署形态。
+
+**实测**（本机，release 二进制，服务仍在跑旧版）：
+
+- `Conduit.exe exec whoami` → `nt authority\system`，退出码 0：SCM PID 路线不误杀。
+- `CONDUIT_PIPE_NAME` 指向一个 `NamedPipeServerStream` 假服务：
+  客户端报「管道对端不是本机的 Conduit 进程（image=…pwsh.exe）」并退出 1，
+  假服务 `bytes=0`。令牌一字节都没出去。
+- 没做「停服务后真抢注」的演练：停生产服务属不可逆动作，且当前会话非提权、重启
+  服务要管理员。用 `CONDUIT_PIPE_NAME` 隔离演练覆盖了同一条判据。
+
+**顺带发现的旁证**：测试里想建「同名第二实例」时拿到 `ACCESS_DENIED` ——
+非 SYSTEM 进程建附加实例需要 `FILE_CREATE_PIPE_INSTANCE`，而 `pipe_sddl()` 只给
+安装用户 `RX`。说明那套 DACL 对安装用户确实是最小权限，客户端拿不到建实例的能力。
+
+**测试的坑**：这条护栏必须断言 `pipe_open_mode(true)` 的位本身。行为断言（同名
+首实例创建失败）在本机**无标志时也是绿的**——测试进程本来就没权限建第二实例，
+分不出「因为标志」还是「因为权限」。变异 24 第一版就是靠行为断言，跑了没红。
+
 ## 变更文件
 
 ```
@@ -134,7 +175,13 @@ src/common.rs               dir_writable_by_unprivileged、sid_is_untrusted_writ
 src/exec.rs                 writable_program_dir；修 run_as_user 过时注释；
                             new_job_id 加自增序号；新增 writable_cwd
 src/server.rs               PATH 解析门、approver 传递、Deny/Confirm 审计行补 params；
-                            policy_decision 加 cwd_writable
+                            policy_decision 加 cwd_writable；
+                            create_pipe→create_pipe_named、pipe_open_mode 首实例标志、
+                            accept_one/first_instance 状态机、pipe_name_squatted 事件
+src/protocol.rs             connect_client 发送前 verify_server_process（SCM PID → 映像路径）
+src/winapi_raw.rs           FILE_FLAG_FIRST_PIPE_INSTANCE、ERROR_ACCESS_DENIED、
+                            GetNamedPipeServerProcessId、QueryFullProcessImageNameW
+src/service.rs              running_process_id()（仅 RUNNING 且 PID 非 0）
 src/consent.rs              approve/deny 加 by、.approved 转 JSON、parse_approval、take_approval 返回元组
 src/policy.rs               dev 数组收紧、构建工具 arg_forbid；Action::cwd() 访问器；
                             TIGHTENED_RULE_IDS 与 stale_tightened_rules
@@ -144,7 +191,7 @@ CHANGELOG.md                Unreleased：Added 2、Changed 1、Fixed 3
 README.md                   exec.log 格式示例补命令本体与 approved_by；
                             命令表补 doctor、事件表补 cwd_writable
 docs/授权策略.md             §2 PATH 解析门、§4 默认列表与构建工具判据
-docs/测试说明.md             225 个测试、服务矩阵 4→5、变异 17–23、mtime 陷阱
+docs/测试说明.md             228 个测试、protocol 40→42、server 32→33、变异 17–25、mtime 陷阱
 scripts/git-hooks/pre-commit  diff 加 core.quotepath=false，修中文路径被判越界
 docs/handoff/l3-security-hardening.md  本文件
 docs/handoff/CURRENT        指向本任务
@@ -153,11 +200,10 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**225 passed / 0 failed**
-  （2026-12-05 22:32 全量复跑）。
-- `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警
-  （`FILE_EXECUTE` 已提回生产侧，doctor 与测试都用它，不再有 never used）。
-- 变异验证七处，均真红后还原（`还原校验: OK`）：
+- `cargo test --target x86_64-pc-windows-gnu`：**228 passed / 0 failed**
+  （2026-12-05 22:47 全量复跑）。
+- `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
+- 变异验证九处，均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
   - 18 `parse_approval` 丢掉 `by` → `approve_then_replay_is_allowed_once` FAILED
   - 19 `VS_FIXEDFILEINFO` 偏移退回 `add(1)/add(2)` → 读到 `1.0.1.5`，断言 FAILED
@@ -167,11 +213,14 @@ project.yaml                current_task / handoff / last_reconciled
     报「作业 ID 出现重复」
   - 22 `writable_cwd` 恒 false → `writable_cwd_flags_user_writable_dir` FAILED
   - 23 旧规则判据放宽成「凡 `allow-dev-` 皆报」→ 两条判据测试同时 FAILED
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,451,000 字节，
-  2026-12-05 22:32，`FileVersion = 1.5.0`，
-  SHA256 `B5CCCB4008C54EC6A2C1AD5A0D43E188CAF2A845520B3A79132F9075379A10D5`。
+  - 24 `pipe_open_mode` 不叠加 `FILE_FLAG_FIRST_PIPE_INSTANCE` → 位断言 FAILED
+    （行为断言不红，原因见「管道抢注防护」末段）
+  - 25 `image_allowed` 恒 true → `image_allowed_rejects_foreign_image` FAILED
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,459,866 字节，
+  2026-12-05 22:47，`FileVersion = 1.5.0`，
+  SHA256 `00DE6A3B441BD694EB19663F2EAAC47A642C609CB903E73F3B843758112EEBFA`。
   历次：`4C4FC085…B8CDE64CB`（ACL 前）→ `49B670D4…CE3E814D`（ACL）→
-  `A3B33652…7EC043071`（作业 ID）→ 本次。
+  `A3B33652…7EC043071`（作业 ID）→ `B5CCCB40…379A10D5`（doctor）→ 本次。
 
 ## 未决问题
 
@@ -313,3 +362,23 @@ release 2,451,000 字节，SHA256 `B5CCCB40…379A10D5`。
 过程中踩到一个会伪造结论的陷阱：变异还原用 `Copy-Item`/`Move-Item` 会保留原 mtime，
 cargo 因此不重编，拿变异版二进制去跑，得到「还原后仍红」的假结果。必须在还原后
 `touch` 源文件。已写进 `docs/测试说明.md`，本轮差点因此误判变异 23 没通过。
+
+### 2026-12-05 22:50
+
+管道首实例保护 + 客户端对端校验。改动：`src/winapi_raw.rs`（两个常量、两个声明）、
+`src/server.rs`（`create_pipe_named` / `pipe_open_mode` / `accept_one` 的
+`first_instance` 状态机、`pipe_name_squatted` 事件、1 测试）、
+`src/service.rs`（`running_process_id`）、`src/protocol.rs`
+（`verify_server_process` + `image_allowed` + 2 测试）、`CHANGELOG.md`（Fixed +1）、
+`docs/测试说明.md`（228 个、protocol 42、server 33、变异 24–25）、本文件。
+
+验证：228 passed / 0 failed；clippy 零告警；变异 24、25 各自真红并还原（含 touch）；
+release 2,459,866 字节，SHA256 `00DE6A3B…112EEBFA`。
+
+真机两条：`exec whoami` → `nt authority\system`（不误杀）；假服务演练
+`bytes=0` + 客户端退出 1（挡得住）。没停生产服务做真抢注，理由见上节。
+
+变异 24 第一版没红，暴露的是测试本身的弱点而不是代码：本机测试进程建不了同名第二
+实例（缺 `FILE_CREATE_PIPE_INSTANCE`），行为断言在无标志时也绿。改成断言
+`pipe_open_mode` 的位之后才红。这条和 22:40 的 `writable_cwd` 是同一类问题——
+「测试通过」需要一个能解释得通的失败路径才算数。

@@ -195,6 +195,12 @@ Conduit -h                 命令行帮助
 
 令牌本身仍是高权限凭据，不要写进日志、提交到仓库或外传。
 
+客户端在把令牌写进管道**之前**会先校验对端：比对 SCM 里记录的服务 PID 与管道服务端
+进程 ID，相等即通过；不等或服务没在跑时，退回读取对端映像路径，只接受
+`%ProgramData%\Conduit\Conduit.exe` 或当前程序自身。对不上就断开并报
+「管道对端不是本机的 Conduit 进程」，一个字节都不发。`Conduit server` 前台调试和
+`CONDUIT_PIPE_NAME` 隔离演练因此仍可用。
+
 ### 调用形态
 
 **主入口是 `Conduit exec`（结构化 argv，不经 shell）**，`Conduit run` 用于必须使用  
@@ -325,7 +331,13 @@ Conduit deny <id>
 
 其余事件用于排障：`exec_error` `exec_timeout` `exec_nonzero_exit` `taskkill_failed`  
 `temp_cleanup_failed` `connection_timeout` `acl_setup_failed` `token_rotate` `service_start`  
-`confirm_consumed` `update_rejected` `update_rollback` `update_done`。
+`confirm_consumed` `update_rejected` `update_rollback` `update_done` `pipe_name_squatted`。
+
+`pipe_name_squatted` 表示服务启动时发现 `\\.\pipe\Conduit` 已被别的进程占着：
+首实例带 `FILE_FLAG_FIRST_PIPE_INSTANCE`，名字被占时 `CreateNamedPipeW` 直接失败，
+服务因此拒绝启动。看到这条不要当噪声——它意味着有一个低权限进程在服务起来之前建了
+同名管道，客户端如果连过去就会把 SYSTEM 令牌交给它。处置：找出持有该管道的进程，
+清掉后重启服务。
 
 `exec.log` 是另一份记录，按行追加、长期保留，格式为：
 

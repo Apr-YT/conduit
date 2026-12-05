@@ -892,6 +892,26 @@ pub fn query_status() -> Result<ServiceState, Box<dyn std::error::Error>> {
     Ok(status.current_state)
 }
 
+/// 服务处于 RUNNING 时返回它自己的 PID（SCM 记录的 `dwProcessId`）；
+/// 未运行、未安装或打不开服务时返回 None。
+///
+/// 用途：客户端连上命名管道后核对「对面那个 PID 是不是服务本身」。
+/// 为什么不是打开对端进程去读映像路径：`OpenProcess` 对 SYSTEM 进程在普通用户会话下
+/// 直接 ACCESS_DENIED(5)（2026-12-05 实测），而查 SCM 是普通用户能做的
+/// —— `install` 已给安装用户授了 QUERY_STATUS。走 SCM 这条路才可能对非提权客户端
+/// 生效，否则「防抢注」会把正常客户端一起挡死。
+pub fn running_process_id() -> Option<u32> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let service = manager
+        .open_service(common::SERVICE_NAME, ServiceAccess::QUERY_STATUS)
+        .ok()?;
+    let status = service.query_status().ok()?;
+    if status.current_state != ServiceState::Running {
+        return None;
+    }
+    status.process_id.filter(|p| *p != 0)
+}
+
 /// 从 SCM 派发进入服务主循环（main 中检测到 --service 时调用）
 pub fn run_as_service() -> Result<(), Box<dyn std::error::Error>> {
     windows_service::service_dispatcher::start(common::SERVICE_NAME, ffi_service_main)?;

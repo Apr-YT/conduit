@@ -132,6 +132,29 @@
   `AtomicU64`，保证唯一；毫秒仍在前缀，`Conduit jobs` 按 ID 排序等于按时间排序，
   前缀匹配的用法不受影响。变异验证：退回旧格式后
   `new_job_id_is_unique_within_same_millisecond` FAILED。
+- **命名管道名字可被抢注，客户端会把 SYSTEM 令牌交给假服务。** 服务端每次
+  `accept_one` 都用 `PIPE_UNLIMITED_INSTANCES` 建实例、不带
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`，`\\.\pipe\Conduit` 谁先建谁占；客户端
+  `connect_client` 连上就发令牌，从不检查对端是谁。结果是：低权限进程只要在服务
+  启动前（或重启窗口里）建了同名管道，就能收走一个等同于 SYSTEM 的令牌。
+  服务侧：首实例带 `FILE_FLAG_FIRST_PIPE_INSTANCE`，名字已被占用时
+  `CreateNamedPipeW` 返回 `ERROR_ACCESS_DENIED`，转成 `AddrInUse`、记
+  `pipe_name_squatted` 事件并让服务拒绝启动 —— 把「名字被占」变成可见的启动失败，
+  而不是继续跑一个客户端连不上（或悄悄连到别人）的服务。后继实例不带该标志。
+  客户端侧：发送任何字节前先校验对端。先比对 `service::running_process_id()`
+  （SCM 记录的 PID）与 `GetNamedPipeServerProcessId`，相等即通过；不等或服务未跑时
+  退回 `OpenProcess` + `QueryFullProcessImageNameW` 读映像路径，只接受
+  `data_dir\Conduit.exe` 或当前程序自身（比较忽略大小写）。
+  为什么不能只按路径校验：Medium 完整性下 `OpenProcess` 打开 SYSTEM 进程直接返回
+  `拒绝访问 (os error 5)`（2026-12-05 实测），只走路径会把所有非提权客户端全断掉，
+  正好砸掉中继存在的理由；而抢注者与客户端同用户，`OpenProcess` 打得开、路径校验
+  能正常挡住。
+  验证：`Conduit exec whoami` → `nt authority\system`，正常链路没被误杀；用
+  `CONDUIT_PIPE_NAME` 指向一个 `NamedPipeServerStream` 假服务，客户端报
+  「管道对端不是本机的 Conduit 进程（image=…pwsh.exe）」并退出 1，假服务读到
+  **0 字节**。变异验证：去掉 `FILE_FLAG_FIRST_PIPE_INSTANCE` 后
+  `first_pipe_instance_flag_rejects_existing_name` FAILED；`image_allowed` 恒返回
+  true 后 `image_allowed_rejects_foreign_image` FAILED。
 
 
 ## [1.5.0] - 2026-12-01

@@ -31,6 +31,17 @@ pub const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
 pub const PIPE_WAIT: u32 = 0x0000_0000;
 pub const PIPE_UNLIMITED_INSTANCES: u32 = 255;
 
+/// `CreateNamedPipeW` 的 `dwOpenMode` 标志：名字已被别的进程占用时拒绝创建。
+///
+/// 用途是**抢注检测**：服务启动时先带这个标志创建一个实例——
+/// 成功则说明 `\\.\pipe\Conduit` 此刻没有别人持有；失败（`ERROR_ACCESS_DENIED`）
+/// 说明有另一个进程已经建了同名管道，客户端连过去会把令牌发给它。
+/// 只有第一个实例能带这个标志，后续实例会因「首实例已存在」而失败。
+pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+
+/// `CreateNamedPipeW` 在首实例已存在（被他人占用）时置的错误码。
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+
 // ---- 文件访问 ----
 pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -215,6 +226,21 @@ extern "system" {
     // ---- 进程身份（审计）----
     /// 获取命名管道客户端的进程 ID（服务端审计"谁在调用"）
     pub fn GetNamedPipeClientProcessId(Pipe: HANDLE, ClientProcessId: *mut u32) -> BOOL;
+
+    /// 获取命名管道**服务端**的进程 ID。
+    ///
+    /// 客户端侧用：连上管道后先问「对面是谁」，再决定要不要把令牌发出去。
+    /// 低权限进程可以抢注同名管道，如果不校验对端就发请求，令牌直接落到对方手里。
+    pub fn GetNamedPipeServerProcessId(Pipe: HANDLE, ServerProcessId: *mut u32) -> BOOL;
+
+    /// 取进程映像的完整路径（Vista+，需要 `PROCESS_QUERY_LIMITED_INFORMATION`）。
+    /// `lpExeName` 由调用方提供缓冲区，`lpdwSize` 进出参：入为容量（字符数），出为长度。
+    pub fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: u32,
+        lpExeName: *mut u16,
+        lpdwSize: *mut u32,
+    ) -> BOOL;
 
     pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: BOOL, dwProcessId: u32) -> HANDLE;
 

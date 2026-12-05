@@ -350,7 +350,103 @@ pub fn write_frame(file: &mut File, data: &[u8]) -> io::Result<()> {
 /// 与「实例忙（ERROR_PIPE_BUSY=231 / ERROR_SEM_TIMEOUT=121）」分开处理：
 /// 前者立即返回精准的「服务未运行」错误，后者才进入等待重试循环。
 pub fn connect_client() -> io::Result<File> {
-    connect_client_to(&common::pipe_name())
+    let file = connect_client_to(&common::pipe_name())?;
+    verify_server_process(&file)?;
+    Ok(file)
+}
+
+/// 确认管道对端确实是本机的 Conduit 进程，**在发送任何字节之前**。
+///
+/// 为什么必须做：命名管道名在同一台机器上是全局命名空间，低权限进程可以用
+/// `CreateNamedPipeW` 抢先建出 `\\.\pipe\Conduit`。客户端若不核对对端身份，
+/// 一连上就把带令牌的请求帧写过去 —— 令牌当场落到抢占者手里，而令牌等同 SYSTEM。
+///
+/// 服务端侧也有首实例检测（`FILE_FLAG_FIRST_PIPE_INSTANCE`），但那只覆盖
+/// 「服务启动时名字已被占」这一种时序；服务运行期间插一条同名实例仍有可能，
+/// 所以客户端这一侧必须自己再确认一次。
+///
+/// 判据是**映像路径**而不是 PID 或进程名：路径落在受 ACL 保护的数据目录里，
+/// 普通用户改不了那个文件；进程名可以随便起，PID 也可以复用。
+fn verify_server_process(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    let handle = file.as_raw_handle() as winapi_raw::HANDLE;
+    let mut pid: u32 = 0;
+    if unsafe { winapi_raw::GetNamedPipeServerProcessId(handle, &mut pid) } == 0 || pid == 0 {
+        return Err(io::Error::other(
+            "无法确认管道对端身份（GetNamedPipeServerProcessId 失败），拒绝发送令牌",
+        ));
+    }
+
+    // ① 主判据：SCM 说服务在跑，那管道对端必须就是那个 PID。
+    //
+    // 这条不需要打开任何进程，普通用户可做，因此对非提权客户端同样有效 ——
+    // 而 `OpenProcess` 读 SYSTEM 进程的路径在普通会话下是 ACCESS_DENIED(5)
+    //（2026-12-05 实测：这条实测把最初的「只按路径校验」方案否掉了，
+    //  那样会让所有非提权客户端连不上，正好回到这个中继本来要解决的问题）。
+    if let Some(svc_pid) = crate::service::running_process_id() {
+        if pid == svc_pid {
+            return Ok(());
+        }
+        // 服务在跑，管道对端却不是它 —— 有人插了一条同名实例。
+        // 仍然给一次机会：若对端映像就是本机部署的 Conduit.exe
+        //（例如刚重启、SCM 记录的 PID 尚未刷新），放行；否则拒绝。
+    }
+
+    // ② 次判据：读对端映像路径，必须落在受 ACL 保护的位置。
+    // 只有「对端与我们同权限级别」时才打得开 —— 前台 `Conduit server` 调试、
+    // 或攻击者的抢注进程，都属于这种情况，所以这条正好能区分二者。
+    let h =
+        unsafe { winapi_raw::OpenProcess(winapi_raw::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return Err(io::Error::other(format!(
+            "管道对端不是正在运行的服务（pid={pid}，服务 pid={:?}），\
+             且无法打开该进程核对映像路径（{}）。已拒绝发送令牌",
+            crate::service::running_process_id(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    let ok = unsafe { winapi_raw::QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size) };
+    unsafe { winapi_raw::CloseHandle(h) };
+    if ok == 0 {
+        return Err(io::Error::other(
+            "无法读取管道对端进程的映像路径，拒绝发送令牌",
+        ));
+    }
+    let got = String::from_utf16_lossy(&buf[..(size as usize).min(buf.len())]);
+
+    if image_allowed(&got) {
+        return Ok(());
+    }
+
+    let deployed = common::data_dir().join("Conduit.exe");
+    Err(io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        format!(
+            "管道对端不是本机的 Conduit 进程（pid={pid}, image={got}）。\n\
+             可能有人在抢注 {} 冒领请求。已拒绝发送令牌。\n\
+             合法路径应为本机部署的 {} 或当前程序自身",
+            common::pipe_name(),
+            deployed.display()
+        ),
+    ))
+}
+
+/// 对端映像路径是否属于「本机合法的 Conduit 进程」。
+///
+/// 两种合法值：部署目录里的 `Conduit.exe`（服务模式），或当前进程自身
+/// （`Conduit server` 前台调试、`CONDUIT_PIPE_NAME` 隔离演练）。
+/// 比较忽略大小写：Windows 路径本身不区分大小写，`QueryFullProcessImageNameW`
+/// 返回的大小写取决于实际文件系统记录，不能靠它做精确匹配。
+fn image_allowed(got: &str) -> bool {
+    let deployed = common::data_dir().join("Conduit.exe");
+    let mut allowed: Vec<String> = vec![deployed.to_string_lossy().into_owned()];
+    if let Ok(me) = std::env::current_exe() {
+        allowed.push(me.to_string_lossy().into_owned());
+    }
+    allowed.iter().any(|p| p.eq_ignore_ascii_case(got))
 }
 
 /// 同 [`connect_client`]，但显式指定管道名。
@@ -459,6 +555,43 @@ pub fn err_response(msg: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_allowed_accepts_self_and_deployed() {
+        // 自身：`Conduit server` 前台调试、隔离演练都走这个身份
+        let me = std::env::current_exe().expect("取自身路径失败");
+        assert!(
+            super::image_allowed(&me.to_string_lossy()),
+            "当前进程自身必须被接受，否则前台调试模式全断"
+        );
+
+        // 部署路径：服务模式
+        let deployed = common::data_dir().join("Conduit.exe");
+        assert!(
+            super::image_allowed(&deployed.to_string_lossy()),
+            "部署目录里的 Conduit.exe 必须被接受"
+        );
+
+        // Windows 路径不区分大小写，QueryFullProcessImageNameW 返回的大小写
+        // 取决于磁盘记录，不能靠大小写精确匹配。
+        assert!(
+            super::image_allowed(&deployed.to_string_lossy().to_uppercase()),
+            "路径比较必须忽略大小写"
+        );
+    }
+
+    #[test]
+    fn image_allowed_rejects_foreign_image() {
+        // 抢注者：自己的进程名随便起，但映像路径不在受保护目录里
+        assert!(
+            !super::image_allowed("C:\\Windows\\System32\\cmd.exe"),
+            "系统程序冒充服务必须被拒"
+        );
+        assert!(
+            !super::image_allowed("C:\\Users\\Public\\Conduit.exe"),
+            "放在公共可写目录的同名文件必须被拒"
+        );
+    }
 
     /// 构造一个「合法」的 legacy shell 请求，仅覆盖被测字段，避免每个用例重复样板。
     fn req(token: &str, command: &str) -> Request {
