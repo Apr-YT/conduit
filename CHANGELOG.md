@@ -87,6 +87,21 @@
   这个既有解析约定）；Deny 与 Confirm 分支的审计行补上脱敏后的 `params`。
   变异验证：让 `parse_approval` 丢掉 `by` 后 `approve_then_replay_is_allowed_once`
   FAILED。
+- **数据目录的安装用户 ACE 从 `R` 提到 `RX`，修「客户端自己跑不起来」。**
+  `set_one_dir_acl` 原先给安装用户与 `INTERACTIVE` 授 `(OI)(CI)R`。`R` 是
+  `FILE_GENERIC_READ`，**不含 `FILE_EXECUTE`**，而 `Conduit.exe` 就住在同一个
+  数据目录里、客户端必须以该用户身份启动它。2026-12-05 造真实 confirm 演练时
+  撞到：Medium 完整性会话执行 `C:\ProgramData\Conduit\Conduit.exe --help` 直接
+  `拒绝访问`，经 `C:\WINDOWS\Conduit.cmd` 转发同样 `Access is denied`；
+  `Get-Acl` 显示该用户只有 `Read, Synchronize`，而 `BUILTIN\Administrators` 与
+  SYSTEM 都是 `FullControl`（继承），所以提权会话察觉不到、只有普通会话全废
+  —— 而「不需要 UAC 提权」正是这个中继存在的理由。
+  写位仍为 0：`RX` 只比 `R` 多执行位，目录不可写这条底线不变。
+  新测试 `set_dir_acl_grants_execute_to_installed_user` 用二进制 DACL 遍历断言
+  `FILE_EXECUTE` 置位且 `WRITE_BITS` 为空（不解析 `icacls` 文本，那是本地化的）；
+  变异验证：把 `rx` 退回 `r` 后该测试 FAILED，报「缺少 FILE_EXECUTE（掩码
+  `0x00120089`）」。注意**已部署机器需要重跑一次 `set_dir_acl` 才会变更 ACL**
+  （服务启动时经 `ensure_service_acl` 调用），旧二进制装的机器上仍是 `(R)`。
 
 
 ## [1.5.0] - 2026-12-01

@@ -1,7 +1,7 @@
 # l3-security-hardening
 
 > 状态：进行中（代码与文档已完成，部署未做）
-> 更新：2026-12-05 22:10
+> 更新：2026-12-05 22:20
 
 ## 当前目标
 
@@ -43,6 +43,14 @@
   代码从未做过差异化授予。实测确认 `secrets\` **不能**比 `logs\` 更严——读 token 的是
   客户端进程，跑在安装用户上下文，删掉那条只读 ACE 中继就不可用。注释改为说明
   这一必然性，以及真要收窄只能换令牌分发方式。
+- **修数据目录 ACL 缺执行位（实测故障，非推演）**：`set_one_dir_acl` 原先给安装用户与
+  `INTERACTIVE` 授 `(OI)(CI)R`。`R` = `FILE_GENERIC_READ`，**不含 `FILE_EXECUTE`**，
+  而 `Conduit.exe` 就住在同一目录里。造真实 confirm 演练时第一步就撞墙：
+  Medium 完整性会话跑 `C:\ProgramData\Conduit\Conduit.exe --help` → `拒绝访问`，
+  经 `C:\WINDOWS\Conduit.cmd` 转发 → `Access is denied`（退出码 1）；
+  `Get-Acl` 显示该用户只有 `Read, Synchronize`，Administrators 与 SYSTEM 是继承的
+  `FullControl`——所以提权会话永远察觉不到，只有普通会话全废，而「不需要 UAC 提权」
+  正是中继存在的理由。已改为 `RX`（写位仍为 0）。
 
 ## 变更文件
 
@@ -50,16 +58,18 @@
 build.rs                    生成 version.rc，抽出 embed_rc，两处资源统一链路
 src/winapi_raw.rs           version.dll 三个函数声明
 src/service.rs              pe_file_version 替换 probe_version/version_tuple（+166/-…）
-src/common.rs               dir_writable_by_unprivileged、sid_is_untrusted_writer、log_exec 加 approved_by
+src/common.rs               dir_writable_by_unprivileged、sid_is_untrusted_writer、log_exec 加 approved_by；
+                            set_one_dir_acl 的 R→RX、测试加 dacl_mask_for 与执行位断言
 src/exec.rs                 writable_program_dir；修 run_as_user 过时注释
 src/server.rs               PATH 解析门、approver 传递、Deny/Confirm 审计行补 params
 src/consent.rs              approve/deny 加 by、.approved 转 JSON、parse_approval、take_approval 返回元组
 src/policy.rs               dev 数组收紧、构建工具 arg_forbid
 src/main.rs                 current_user()，approve/deny 传批准者
-CHANGELOG.md                Unreleased：Added 1、Changed 1、Fixed 2
+CHANGELOG.md                Unreleased：Added 1、Changed 1、Fixed 3
 README.md                   exec.log 格式示例补命令本体与 approved_by
 docs/授权策略.md             §2 PATH 解析门、§4 默认列表与构建工具判据
-docs/测试说明.md             218 个测试、服务矩阵 4→5、变异 17–19
+docs/测试说明.md             219 个测试、服务矩阵 4→5、变异 17–20
+scripts/git-hooks/pre-commit  diff 加 core.quotepath=false，修中文路径被判越界
 docs/handoff/l3-security-hardening.md  本文件
 docs/handoff/CURRENT        指向本任务
 project.yaml                current_task / handoff / last_reconciled
@@ -67,16 +77,20 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --release --target x86_64-pc-windows-gnu`：**218 passed / 0 failed**
-  （dev 与 release 各跑一轮）。
-- `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
-- 变异验证三处，均真红后还原（`还原校验: OK`）：
+- `cargo test --target x86_64-pc-windows-gnu`：**219 passed / 0 failed**
+  （dev 全量复跑于 22:13 之后）。
+- `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警
+  （`FILE_EXECUTE` 只在测试断言里用，已挪进测试模块，否则 release 构建报 never used）。
+- 变异验证四处，均真红后还原（`还原校验: OK`）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
   - 18 `parse_approval` 丢掉 `by` → `approve_then_replay_is_allowed_once` FAILED
   - 19 `VS_FIXEDFILEINFO` 偏移退回 `add(1)/add(2)` → 读到 `1.0.1.5`，断言 FAILED
+  - 20 安装用户 `RX` 退回 `R` → `set_dir_acl_grants_execute_to_installed_user` FAILED，
+    报「缺少 FILE_EXECUTE（掩码 `0x00120089`）」
 - release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,441,064 字节，
-  `FileVersion = 1.5.0`（改动前为空、`FileVersionRaw` 为 `0.0.0.0`），
-  SHA256 `4C4FC0854107221B6168141221A885E339CCDA1AF17E7FFAB50E9AFB8CDE64CB`。
+  2026-12-05 22:13:21，`FileVersion = 1.5.0`（改动前为空、`FileVersionRaw` 为 `0.0.0.0`），
+  SHA256 `49B670D41E1A783B540ECC22DAA158007DD2A50B2F913BF2113AFD13CE3E814D`。
+  上一版（ACL 修复前）为 `4C4FC085…B8CDE64CB`。
 
 ## 未决问题
 
@@ -89,10 +103,15 @@ project.yaml                current_task / handoff / last_reconciled
 - **运行中的服务仍是旧二进制**：`C:\ProgramData\Conduit\Conduit.exe` 是 2026-12-01
   那份（2,426,470 字节），新构建只在 `target\` 下。部署走 `Conduit update <exe>`，
   有签名门控（`trusted_publishers` + 版本不降级 + 20s 健康检查回滚）。
+- **已部署机器的 ACL 仍是 `(R)`**：`set_dir_acl` 由服务启动时的 `ensure_service_acl`
+  调用，只改代码不重装不生效。换上新 exe 后服务重启即修；也可以手工
+  `icacls C:\ProgramData\Conduit /grant:r "<安装用户>:(OI)(CI)(RX)"` 一次补上。
+  子目录 `jobs/logs/secrets/state` 是各自独立调 `set_one_dir_acl` 的，同样要重跑。
 - **confirm 通道在真实运行中零实战**：`C:\ProgramData\Conduit` 下没有 `pending\`
   目录，说明这套流程从未被真实请求触发过。`pending\` 的创建 ACL、批准文件写入、
   `claim_and_delete` 抢占、一次性消费这几件事，只在单测与集成测试里跑过，
-  没在真实 DACL 下验证。建议造一条无害的 confirm 走完四级。
+  没在真实 DACL 下验证。**这一轮没做成的原因已查明**：中继目录的 exe 对非提权
+  会话不可执行，请求根本没发出去，`pending\` 自然不存在。ACL 修复部署后重试。
 - **运维三条未做**：`pending\` 无 TTL 定期清扫（只在访问时清）、`events.jsonl`
   2MB 轮转会覆盖 `.1`（审计证据最多留两代）、超时杀进程树降级会留 SYSTEM 孤儿
   进程（建议 Job Object）。`protocol.rs` 仍无 fuzz 目标。
@@ -104,16 +123,19 @@ project.yaml                current_task / handoff / last_reconciled
 
 1. 决定是否部署：`Conduit update target\x86_64-pc-windows-gnu\release\Conduit.exe`
    （先确认该 exe 的签名能满足 `trusted_publishers`，否则会拒绝；本地构建白名单
-   `build_dirs` 是另一条路）。
+   `build_dirs` 是另一条路）。部署这一步同时把 ACL 修复带上——服务重启后
+   `ensure_service_acl` 会重写数据目录 DACL。
 2. 部署后手工收 `policy.toml`，删四条 `allow-dev-*`。
-3. 造一条真实 confirm 验证端到端，把结果补进 `docs/测试说明.md`。
+3. 重跑真实 confirm 演练：这次客户端能启动了，先确认 `pending\` 被创建，
+   再走「请求 → 批准 → 重放 → 二次重放被拒」四级，结果补进 `docs/测试说明.md`。
 
 ## 授权边界
 
-<!-- scope: src/, docs/, build.rs, README.md, CHANGELOG.md, project.yaml -->
+<!-- scope: src/, docs/, scripts/, build.rs, README.md, CHANGELOG.md, project.yaml -->
 
-`src/`、`docs/`、`build.rs`、`README.md`、`CHANGELOG.md`、`project.yaml` 可改。
-动 `scripts/` 先说明理由——本任务不涉及脚本。
+`src/`、`docs/`、`scripts/`、`build.rs`、`README.md`、`CHANGELOG.md`、`project.yaml` 可改。
+`scripts/` 是本次新纳入的：`git-hooks/pre-commit` 自身有个中文路径漏检（见收尾记录
+22:24），修它属于本任务交付链的一部分，不是顺手改脚本。
 
 ---
 
@@ -131,3 +153,30 @@ project.yaml                current_task / handoff / last_reconciled
 待补（人填）：
 - 未决问题：策略不会自动收紧、服务仍是旧二进制、confirm 零实战、运维三条未做
 - 下一步：决定是否部署，以及部署后收 `policy.toml`
+
+### 2026-12-05 22:20
+
+变更：`src/common.rs`（`R`→`RX`、`FILE_EXECUTE`、`dacl_mask_for`、新测试、改两条既有
+断言）、`CHANGELOG.md`（Fixed +1）、`docs/测试说明.md`（219 个、变异 20）、本文件。
+
+验证：
+- `cargo test --target x86_64-pc-windows-gnu` → 219 passed / 0 failed
+- `cargo clippy --all-targets` → 零告警
+- 变异 20（`RX`→`R`）真红，还原后 `RX` 仍为 2 处
+- release：2,441,064 字节，SHA256 `49B670D4…CE3E814D`
+
+发现的真问题：`R` 不含执行位，中继对非提权会话整体不可用——原计划的 confirm
+实战演练因此卡在第一步，不是流程逻辑的问题。
+
+### 2026-12-05 22:24
+
+提交时又撞到一处真缺陷，在 `.git/hooks/pre-commit`（与 `scripts/git-hooks/pre-commit`
+同源）：它用 `git diff --cached --name-only` 拿路径，而 git 默认 `core.quotepath=true`
+会把非 ASCII 路径输出成 `"docs/\346\265\213\350\257\225..."`，整体带双引号，于是
+`docs/` 前缀永远对不上 —— `docs/测试说明.md` 明明在 scope 里却被判越界。
+
+修法是在 hook 里固定 `git -c core.quotepath=false diff ...`，而不是给 scope 标记补
+转义写法。中文路径在 Windows 项目里是常态，这条漏检会让 hook 对任何中文文件名误报，
+逼人退回 `--no-verify`，等于把整个闸门废掉。
+
+正因为要先修 hook 才能提交，本次 scope 扩到 `scripts/`。

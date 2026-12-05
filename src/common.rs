@@ -604,15 +604,21 @@ fn set_one_dir_acl(dir: &std::path::Path) -> Result<(), AclError> {
     //   "账户名与安全标识间无任何映射完成"
     // 并**整条命令以非零退出、一条 ACE 都不写**（grant 参数是「全有或全无」）。
     // 因此这里**逐条独立授予**（而非塞进一条 icacls 命令），单条失败不牵连其它。
+    // 安装用户拿 `RX` 而不是 `R`：`R` 是 `FILE_GENERIC_READ`，**不含 `FILE_EXECUTE`**，
+    // 而 `Conduit.exe` 就在这个目录里、客户端必须以安装用户身份启动它。
+    // 2026-12-05 实测：`C:\ProgramData\Conduit\Conduit.exe` 只给了 `Read, Synchronize`，
+    // 于是非提权会话（Medium 完整性）跑 `Conduit exec` 直接 `Access is denied` ——
+    // `C:\WINDOWS\Conduit.cmd` 转发到它，同样返回 1。中继对 Agent 实际不可用。
+    // `RX` 只多一个执行位，仍不可写，目录里的文件无法被替换。
     if let Some(sid) = granted_user_sid() {
         grant_one(&dir_str, "*S-1-5-18:(OI)(CI)F")?; // LocalSystem 完全控制
         grant_one(&dir_str, "*S-1-5-32-544:(OI)(CI)F")?; // Administrators 完全控制（运维/排障必需）
-        grant_one(&dir_str, &format!("*{sid}:(OI)(CI)R"))?; // 安装用户只读（注意 * 前缀）
+        grant_one(&dir_str, &format!("*{sid}:(OI)(CI)RX"))?; // 安装用户读+执行（注意 * 前缀）
     } else {
-        // 退化方案：Interactive 用户只读（仅本机交互登录者可读取令牌）
+        // 退化方案：Interactive 用户读+执行（仅本机交互登录者可读取令牌并启动客户端）
         grant_one(&dir_str, "*S-1-5-18:(OI)(CI)F")?;
         grant_one(&dir_str, "*S-1-5-32-544:(OI)(CI)F")?;
-        grant_one(&dir_str, "*S-1-5-4:(OI)(CI)R")?; // Interactive 只读
+        grant_one(&dir_str, "*S-1-5-4:(OI)(CI)RX")?; // Interactive 读+执行
     }
 
     // 兜底自检：用**二进制 DACL** 确认 SYSTEM 确实有写权限（不依赖本地化显示名）。
@@ -1404,6 +1410,14 @@ mod tests {
     /// 写类权限位（icacls 权限缩写）。
     const WRITE_BITS: [&str; 4] = ["WD", "AD", "WEA", "WA"];
 
+    /// `FILE_EXECUTE`：目录内文件的可执行位（掩码断言用）。
+    ///
+    /// 生产代码里授的是 icacls 文本 `RX`，二进制掩码只在这层校验时用得上，
+    /// 所以常量放在测试模块内 —— 放外面会被「never used」告警指着。
+    /// 一个真实故障（2026-12-05 实测）：`R` 是 `FILE_GENERIC_READ`，**不含这一位**，
+    /// 而 `Conduit.exe` 就住在数据目录里，客户端必须能启动它。
+    const FILE_EXECUTE: u32 = 0x0000_0020;
+
     /// 行尾连续的 `(...)` 权限组从哪个字节开始；行尾不是权限组时返回 None。
     fn perms_start(line: &str) -> Option<usize> {
         let bytes = line.trim_end().as_bytes();
@@ -1562,11 +1576,14 @@ mod tests {
             "修复过度：SYSTEM 失去完全控制，服务将无法写日志/令牌。\n实际 ACL:\n{after}"
         );
 
-        // 6) 断言：**当前用户仍保有只读 ACE**。
+        // 6) 断言：**当前用户仍保有读 + 执行 ACE**。
         // 这条防的是「bare SID 缺 `*` 前缀」缺陷：icacls 把裸 SID 当账户名解析失败
         // （报"账户名与安全标识间无任何映射完成"），该条 grant 静默失败。
         // 变异验证实测：去掉 `*` 前缀后前 5 条断言全部通过 → 属真实漏检，故补此断言。
         // 后果：智能体（用户身份）读不到 token.txt，SYSTEM 中继整体不可用。
+        //
+        // 权限 token 是 `RX` 而不是 `R`：安装用户还要能启动目录里的 Conduit.exe
+        // （见 `set_dir_acl_grants_execute_to_installed_user`）。两者都算通过。
         //
         // icacls 显示的是**账户名**（如 `MACHINE\user`）而非 SID，故需先解析出账户名。
         // ⚠ 大小写不敏感比较：`whoami` 返回小写 `machine\user`，而 `icacls` 打印大写
@@ -1581,13 +1598,14 @@ mod tests {
                     let h = head.to_lowercase();
                     // 首行是「目录 + 空格 + 主体」，主体本身含 `域\名`，
                     // 所以直接后缀比较，不要要求前导反斜杠。
-                    h.ends_with(&user_name) && perms.iter().any(|p| p == "R")
+                    h.ends_with(&user_name)
+                        && perms.iter().any(|p| p == "R" || p == "RX")
                 })
                 .unwrap_or(false)
         });
         assert!(
             user_readable,
-            "当前用户 ({user_name}) 失去只读 ACE。\
+            "当前用户 ({user_name}) 失去读+执行 ACE。\
              典型原因：icacls 的 SID 参数缺少 `*` 前缀，被当账户名解析失败而静默丢弃。\n实际 ACL:\n{after}"
         );
 
@@ -1684,6 +1702,111 @@ mod tests {
             sys_count, 1,
             "set_dir_acl 不幂等：SYSTEM ACE 出现 {sys_count} 次（期望 1）。\
              /grant:r 的 replace 语义被破坏会导致 ACE 无限膨胀。\n实际 ACL:\n{acl}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 目录 DACL 里某 SID 被授予的掩码（所有 ACCESS_ALLOWED ACE 按位或）。
+    ///
+    /// 用二进制 DACL 而不是 `icacls` 文本：后者输出本地化显示名与权限简写，
+    /// 中文系统上按字符串断言必然脆。
+    fn dacl_mask_for(dir: &std::path::Path, want: &str) -> Option<u32> {
+        use core::ffi::c_void;
+        use winapi_raw as w;
+
+        let wide = to_wide(dir.to_string_lossy().as_ref());
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            w::GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                w::SE_FILE_OBJECT,
+                w::DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 || sd.is_null() || dacl.is_null() {
+            return None;
+        }
+        let mut info = w::ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        let mut mask = 0u32;
+        let mut found = false;
+        let ok = unsafe {
+            w::GetAclInformation(
+                dacl,
+                &mut info as *mut _ as *mut c_void,
+                std::mem::size_of::<w::ACL_SIZE_INFORMATION>() as u32,
+                w::ACL_SIZE_INFORMATION_CLASS,
+            )
+        };
+        if ok != 0 {
+            for i in 0..info.AceCount {
+                let mut ace: *mut c_void = std::ptr::null_mut();
+                if unsafe { w::GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
+                    continue;
+                }
+                let p = ace as *const u8;
+                if unsafe { *p } != w::ACCESS_ALLOWED_ACE_TYPE {
+                    continue;
+                }
+                let m = unsafe { *(p.add(4) as *const u32) };
+                if let Some(sid) = sid_to_string(unsafe { p.add(8) } as *const c_void) {
+                    if sid.eq_ignore_ascii_case(want) {
+                        mask |= m;
+                        found = true;
+                    }
+                }
+            }
+        }
+        unsafe {
+            w::LocalFree(sd);
+        }
+        found.then_some(mask)
+    }
+
+    /// ⚠ 安全回归（2026-12-05 线上故障）：安装用户必须能**执行**数据目录里的
+    /// `Conduit.exe`，否则中继对非提权会话整体不可用。
+    ///
+    /// 实测经过：`C:\ProgramData\Conduit\Conduit.exe` 的显式 ACE 只有
+    /// `Read, Synchronize`（`R` = `FILE_GENERIC_READ`，不含 `FILE_EXECUTE`），
+    /// Medium 完整性会话直接运行报 `Access is denied`，经
+    /// `C:\WINDOWS\Conduit.cmd` 转发同样失败 —— 也就是说 Agent 在没有 UAC 提权的
+    /// 情况下根本叫不动这个中继，而「不需要提权」正是它存在的理由。
+    /// 修复是授予 `RX`：多一个执行位，仍不含任何写位，目录内容无法被替换。
+    #[test]
+    fn set_dir_acl_grants_execute_to_installed_user() {
+        let base = std::env::temp_dir().join(format!("CONDUIT-acl-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("创建测试目录失败");
+
+        set_dir_acl(&base).expect("set_dir_acl 应成功");
+
+        let target = match granted_user_sid() {
+            Some(sid) => sid,
+            // 退化分支授予 INTERACTIVE，同样必须是 RX
+            None => "S-1-5-4".to_string(),
+        };
+        let mask = dacl_mask_for(&base, &target).expect("目标主体应有一条显式 ACE");
+
+        assert_ne!(
+            mask & FILE_EXECUTE,
+            0,
+            "{target} 缺少 FILE_EXECUTE（掩码 0x{mask:08X}）：只授 R 会让客户端 \
+             `Access is denied`，中继对非提权会话不可用"
+        );
+        assert_eq!(
+            mask & super::WRITE_BITS,
+            0,
+            "{target} 不得有任何写位（掩码 0x{mask:08X}）：RX 只应比 R 多执行位"
         );
 
         let _ = std::fs::remove_dir_all(&base);
