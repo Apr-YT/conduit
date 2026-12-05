@@ -21,6 +21,13 @@
   `version.rc`，与图标走同一套 `windres` / `rc.exe` 调用与降级逻辑（编译器缺失时
   只告警、不阻断构建）。版本号因此落在签名覆盖范围内 —— 改了它签名就失效，
   成为 `update` 判断「拒绝降级」时唯一不可伪造的输入。
+- **`policy_decision` 审计事件增加 `cwd_writable`。** 表示本次请求的工作目录是否
+  对非特权用户可写。它不参与判定，只做记录：`CreateProcess` 的 `lpCurrentDirectory`
+  决定子进程当前目录，`LoadLibrary("x.dll")` 这类相对名加载会搜当前目录，
+  于是「用户可写的 cwd + SYSTEM 子进程」是一条已知的 DLL 侧加载面。
+  为什么不像程序目录那样降级为确认：程序目录命中可写是异常信号（`git` 正常只该在
+  只读系统目录里），而 cwd 落在用户自己的项目目录是**正常用法**，一律降级会让
+  中继退回「每条命令都要人工点一次」。记录而不拦，是这个位置唯一合理的取舍。
 
 ### Changed
 
@@ -102,6 +109,14 @@
   变异验证：把 `rx` 退回 `r` 后该测试 FAILED，报「缺少 FILE_EXECUTE（掩码
   `0x00120089`）」。注意**已部署机器需要重跑一次 `set_dir_acl` 才会变更 ACL**
   （服务启动时经 `ensure_service_acl` 调用），旧二进制装的机器上仍是 `(R)`。
+- **后台作业 ID 会在同一毫秒内重复。** 原实现是 `秒-毫秒`，
+  `subsec_millis()` 只有 1ms 分辨率，服务端 8 个执行槽并发时两个请求落在同一毫秒
+  就拿到同一个 ID；`spawn_background` 用 `File::create` 写 `jobs\<id>.out`，
+  两个作业因此互相覆盖，`Conduit jobs` 里只剩一条、输出交织。这不是高并发才可能，
+  **同一毫秒内串行调两次就会撞**。改为 `UNIX毫秒-自增序号`：序号来自进程内
+  `AtomicU64`，保证唯一；毫秒仍在前缀，`Conduit jobs` 按 ID 排序等于按时间排序，
+  前缀匹配的用法不受影响。变异验证：退回旧格式后
+  `new_job_id_is_unique_within_same_millisecond` FAILED。
 
 
 ## [1.5.0] - 2026-12-01

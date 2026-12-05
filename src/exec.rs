@@ -163,6 +163,27 @@ pub fn writable_program_dir(program: &str) -> Option<std::path::PathBuf> {
     }
 }
 
+/// 判断请求指定的工作目录是否落在非特权用户可写的目录里。
+///
+/// 与 [`writable_program_dir`] 同源但**不用于降级判定**，只用于审计标记。
+/// 为什么不能像程序目录那样降级为确认：cwd 是调用方主动指定的工作目录，
+/// 绝大多数正常用法就落在用户自己的可写目录里（`D:\project`、`%USERPROFILE%`），
+/// 一律降级会把中继变成「每条命令都要人工点一次」。而程序目录恰恰相反 ——
+/// `git`、`cmake` 这类被授权的程序正常情况下只该出现在只读的系统目录，
+/// 命中可写目录就是异常信号。
+///
+/// 保留这个信号是因为它确实是一条攻击面：`CreateProcess` 的 `lpCurrentDirectory`
+/// 决定子进程的当前目录，而 `LoadLibrary("x.dll")` 这类相对名加载会搜当前目录，
+/// 于是「用户可写的 cwd + SYSTEM 子进程」就可能变成 DLL 侧加载。
+/// 事后能从审计看出「这条命令是在某用户可写目录里跑的」，比完全不记录有用。
+pub fn writable_cwd(cwd: Option<&str>) -> bool {
+    let Some(c) = cwd else { return false };
+    if c.trim().is_empty() {
+        return false;
+    }
+    crate::common::dir_writable_by_unprivileged(std::path::Path::new(c))
+}
+
 /// **结构化执行**：程序 + 参数数组，不经 `cmd.exe`。
 ///
 /// `cwd` 必须由调用方先经策略校验；此处只校验它存在且是目录。
@@ -192,13 +213,27 @@ pub fn run_argv(
     run_child(builder, timeout_ms)
 }
 
-/// 生成可读、按时间可排序的作业 ID。
+/// 进程内单调序号，给作业 ID 补唯一性。
+///
+/// 只用时间戳为什么不够：作业 ID 原本是 `秒-毫秒`，而 `subsec_millis()` 只有
+/// 1ms 分辨率。服务端开 8 个执行槽并发接请求，两个请求落在同一毫秒就会拿到
+/// 同一个 ID，随后 `File::create` 互相覆盖——两个作业写同一个 `.out`，
+/// `Conduit jobs` 里只剩一个，输出交织成一段谁也读不懂的东西。
+/// 这不是「高并发才可能」，同一毫秒内连续两次调用就会撞。
+static JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 生成可读、按时间可排序、且**进程内唯一**的作业 ID。
+///
+/// 形如 `1764930012345-7`：前面是 UNIX 毫秒（保证排序），后面是自增序号
+/// （保证唯一）。序号不参与排序，因为它只在同一毫秒内起作用。
 fn new_job_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}-{}", now.as_secs(), now.subsec_millis())
+    use std::sync::atomic::Ordering;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let n = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{now_ms}-{n}")
 }
 
 fn jobs_dir() -> std::path::PathBuf {
@@ -380,10 +415,16 @@ pub fn run_as_user(
     let id = new_job_id();
     let out_path = public.join(format!("CONDUIT-asu-{id}.out"));
 
-    // 助手不能直接用部署目录里的 exe：那里对安装用户只有 (R)、**没有执行权限**，
-    // CreateProcessAsUser 会以 ACCESS_DENIED(5) 失败 —— 且只在「用户确实没执行权」
-    // 时出现，看起来像随机。复制一份到 Public（用户可写可执行），跑完即删；
-    // 这样保住 argv 的参数语义，也不必为了它去放宽数据目录的 ACL。
+    // 助手复制一份到 Public（用户可写可执行），跑完即删。
+    //
+    // 历史原因：部署目录一度对安装用户只授 `R`（`FILE_GENERIC_READ`，不含
+    // `FILE_EXECUTE`），`CreateProcessAsUser` 会以 ACCESS_DENIED(5) 失败，且只在
+    // 「用户确实没执行权」时出现，看起来像随机。2026-12-05 已把数据目录 ACL
+    // 改成 `RX`（`common::set_one_dir_acl`），新部署上这条复制**不再必要**。
+    //
+    // 但代码留着：旧机器（服务还是旧二进制、ACL 仍是 `(R)`）不会因为升级客户端就
+    // 自动重写 ACL，去掉这段等于把那些机器上的 `--as-user` 打回不可用。
+    // 代价是每次多一次 exe 复制（约 2.4MB）；换掉它是 ACL 全线生效之后再做的事。
     let helper = public.join(format!("CONDUIT-helper-{id}.exe"));
     if let Err(e) = std::fs::copy(&self_exe, &helper) {
         return ExecResult::error(format!("复制助手二进制失败: {e}"));
@@ -1192,8 +1233,8 @@ fn encode_script(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_cmd_meta, run_argv, run_command, run_script_file_in, truncate_utf8,
-        writable_program_dir,
+        escape_cmd_meta, new_job_id, run_argv, run_command, run_script_file_in, truncate_utf8,
+        writable_cwd, writable_program_dir,
     };
     use std::os::windows::io::AsRawHandle;
 
@@ -1573,5 +1614,66 @@ mod tests {
     fn writable_program_dir_none_for_missing_program() {
         // 解析失败交给执行阶段报错，判定阶段不下结论
         assert!(writable_program_dir("CONDUIT-no-such-program-9f3a").is_none());
+    }
+
+    #[test]
+    fn new_job_id_is_unique_within_same_millisecond() {
+        // 原实现是「秒-毫秒」，1ms 分辨率下连续两次调用就会撞。
+        // 撞了之后两个作业写同一个 .out（File::create 是覆盖式的），
+        // 输出交织、Conduit jobs 里只剩一条 —— 串行调用就能复现，不需要并发。
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..20_000 {
+            assert!(seen.insert(new_job_id()), "作业 ID 出现重复");
+        }
+    }
+
+    #[test]
+    fn new_job_id_keeps_time_ordered_prefix() {
+        // 前缀仍是 UNIX 毫秒：Conduit jobs 按 ID 排序等于按时间排序
+        let a = new_job_id();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let b = new_job_id();
+        let pa: u128 = a.split('-').next().unwrap().parse().expect("前缀应是毫秒数");
+        let pb: u128 = b.split('-').next().unwrap().parse().expect("前缀应是毫秒数");
+        assert!(pa <= pb, "后生成的 ID 时间前缀不得更小: {a} vs {b}");
+    }
+
+    #[test]
+    fn writable_cwd_flags_user_writable_dir() {
+        // 审计标记：用户可写的 cwd 要被认出来（DLL 侧加载的落点）
+        let dir = std::env::temp_dir().join(format!("CONDUIT-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录失败");
+
+        // ⚠ 显式授 Everyone 写，不要依赖「安装用户自己」那条分支。
+        // 那条分支读 `state\sid.txt`，而并行跑全量时别的用例会把 `CONDUIT_DATA_DIR`
+        // 指到临时目录，sid 读不到 → owner 未知 → 该分支不成立。
+        // 实测踩过：单独跑这个用例绿，全量跑红，原因就在这里。
+        let out = std::process::Command::new("icacls")
+            .arg(&dir)
+            .arg("/grant")
+            .arg("*S-1-1-0:(OI)(CI)(WD,AD)")
+            .output()
+            .expect("调用 icacls 失败");
+        assert!(out.status.success(), "给测试目录授权失败: {out:?}");
+
+        assert!(
+            writable_cwd(Some(dir.to_string_lossy().as_ref())),
+            "Everyone 可写的目录必须被标记"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writable_cwd_false_for_absent_or_system_dir() {
+        // None 不算风险；系统目录不该被误标
+        assert!(!writable_cwd(None));
+        assert!(!writable_cwd(Some("  ")));
+        if std::path::Path::new("C:\\Windows\\System32").is_dir() {
+            assert!(
+                !writable_cwd(Some("C:\\Windows\\System32")),
+                "System32 不得被判为可写 cwd"
+            );
+        }
     }
 }

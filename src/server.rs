@@ -602,6 +602,10 @@ fn handle_client(mut file: File) {
     let op_str = action.op_kind().as_str().to_string();
     // 审计里的参数必须脱敏（命令可能带 --password=... / API Key）
     let params = common::redact(&action.describe());
+    // cwd 是否非特权用户可写：不做判定、不降级，只让事后审计能看出来。
+    // 理由见 exec::writable_cwd 的文档 —— cwd 可写是常态（用户自己的项目目录），
+    // 一律降级会让中继退回「每条命令都要点一次」，但完全不记录则丢掉一条攻击面信号。
+    let cwd_writable = exec::writable_cwd(action.cwd());
 
     common::log_event(serde_json::json!({
         "ts": common::now_str(),
@@ -611,6 +615,7 @@ fn handle_client(mut file: File) {
         "pid": caller_pid,
         "op": op_str,
         "params": params,
+        "cwd_writable": cwd_writable,
         "decision": verdict.decision.as_str(),
         "rule_id": verdict.rule_id,
         "reason": verdict.reason,

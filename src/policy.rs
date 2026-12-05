@@ -190,6 +190,19 @@ impl Action<'_> {
         }
     }
 
+    /// 本次动作的工作目录（`Op` 类没有 cwd 概念，恒为 `None`）。
+    ///
+    /// 存在的理由：cwd 会决定子进程从哪里加载 DLL、解析相对路径，
+    /// 而策略只对「程序名」做判定，对「在哪个目录下跑」只做 workspace 范围约束。
+    /// 审计需要能看出这条命令是不是跑在一个非特权用户可写的目录里。
+    pub fn cwd(&self) -> Option<&str> {
+        match self {
+            Action::Op { .. } => None,
+            Action::Argv { cwd, .. } => *cwd,
+            Action::Shell { cwd, .. } => *cwd,
+        }
+    }
+
     /// 参数绑定用的规范化字节串 —— 给哈希用，**不是**给人看的。
     ///
     /// 不能拿 `describe()` 当哈希输入：它是空格拼接的展示串，

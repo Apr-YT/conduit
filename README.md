@@ -307,12 +307,19 @@ Conduit deny <id>
 
 | 事件 | 触发点 | 主要字段 |
 | ----------------- | ---------------------- | ------------------------------------------------------------------- |
-| `policy_decision` | 鉴权通过、策略判定完成 | `run_id` `caller` `op` `params` `decision` `rule_id` |
+| `policy_decision` | 鉴权通过、策略判定完成 | `run_id` `caller` `op` `params` `cwd_writable` `decision` `rule_id` |
 | `exec_done` | 命令结束 | `run_id` `exit` `duration_ms` `out_preview` `timed_out` `truncated` |
 | `command_audit` | 审计落定（与 `exec.log` 同时写） | `run_id` `op` `params` `decision` `rule_id` `confirmed` `exit_code` |
 
 `params` 是脱敏后的请求摘要，`--password=`、`-p`、`API_KEY=` 这类参数值会被替换为 `***`。  
 令牌不会出现在任何事件里。
+
+`cwd_writable` 表示本次请求的工作目录是否对非特权用户可写。它**不参与判定**，只做记录：
+`Conduit exec` 用 `CreateProcess` 的 `lpCurrentDirectory` 把子进程放进该目录，
+而 `LoadLibrary("x.dll")` 这类相对名加载会搜当前目录，所以「用户可写的 cwd + SYSTEM 子进程」
+是一条已知的 DLL 侧加载面。不能像程序目录那样一律降级为确认——cwd 落在用户自己的项目目录里
+是正常用法，全降级等于每条命令都要点一次。真实用法里真正该看的是「这条命令为什么要在
+`%TEMP%` 里跑」。
 
 其余事件用于排障：`exec_error` `exec_timeout` `exec_nonzero_exit` `taskkill_failed`  
 `temp_cleanup_failed` `connection_timeout` `acl_setup_failed` `token_rotate` `service_start`  

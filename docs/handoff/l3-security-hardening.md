@@ -52,6 +52,44 @@
   `FullControl`——所以提权会话永远察觉不到，只有普通会话全废，而「不需要 UAC 提权」
   正是中继存在的理由。已改为 `RX`（写位仍为 0）。
 
+## 二轮扫描（2026-12-05 22:40）
+
+顺着「哪里还没被绑定」继续找，逐条读代码确认，不靠推测：
+
+- **作业 ID 同毫秒重复（已修）**：`new_job_id` 是 `秒-毫秒`，1ms 分辨率。
+  服务端 8 槽并发，两请求同毫秒就撞 ID，`jobs\<id>.out` 互相覆盖。
+  串行连调两次即可复现。改为 `毫秒-自增序号`（`AtomicU64`）。
+- **cwd 可写没有任何记录（已补审计字段）**：PATH 门只盖「程序所在目录」，
+  而 `CreateProcess` 的 `lpCurrentDirectory` 决定子进程当前目录，
+  `LoadLibrary("x.dll")` 会搜当前目录。**不能照 PATH 门那样降级**——cwd 落在用户
+  自己的项目目录是正常用法，全降级等于每条命令都要点一次。故只加
+  `policy_decision.cwd_writable` 供事后审计。
+- **`run_as_user` 注释与 `RX` 冲突（已改）**：注释还写着「部署目录对安装用户只有
+  `(R)`、没有执行权限」，那是 ACL 修复前的事实。改后仍保留复制到 `Public` 的代码，
+  理由改为「兼容尚未重跑 `set_dir_acl` 的旧机器」，并注明 ACL 全线生效后可去掉。
+
+排除掉的（读了实现，不成立）：
+
+- `Conduit jobs <id>` 路径穿越：`main.rs` 有 `is_ascii_alphanumeric || - || _` 白名单，
+  且强制拼 `.out`/`.json` 后缀，穿不出去。
+- `install` 覆盖 `C:\Windows\Conduit.cmd`：普通用户对 `C:\Windows` 无写权限，
+  预置符号链接的前提不成立。
+- 协议层 `argv`/`command`/`cwd` 校验：空值、NUL、长度上限、项数上限、版本号都齐。
+
+## 还没做的（按价值排）
+
+1. **`Conduit doctor`**：一条命令回答「为什么不能用」。本轮踩的两个坑（数据目录缺
+   执行位、ACL 改不动要提权）本该被它一眼看出。检查项：服务状态、数据目录 ACL
+   是否 `RX`、客户端 exe 能否执行、`secrets\token.txt` 可读性、管道能否连通、
+   策略里是否还留着 `allow-dev-*`。这是目前最大的功能缺口。
+2. **命名管道没有首实例保护**：`CreateNamedPipeW` 缺 `FILE_FLAG_FIRST_PIPE_INSTANCE`。
+   低权限进程可抢先创建同名管道，客户端可能把令牌发给假服务。改动要区分首实例与
+   后续实例，风险中等，需单独一轮。
+3. **`jobs\` 无上限无清理**：后台作业输出永久堆积，`jobs` 目录只增不减。
+4. **`enable_privilege` 失败不留痕**：只返回 bool，降权链路排障时没有线索。
+5. `pending\` 无 TTL 清扫、`events.jsonl` 两代轮转、超时杀树后可能留 SYSTEM 孤儿
+   （建议 Job Object，代码里已有 Job，但 `taskkill` 路径没走它）。
+
 ## 变更文件
 
 ```
@@ -60,10 +98,12 @@ src/winapi_raw.rs           version.dll 三个函数声明
 src/service.rs              pe_file_version 替换 probe_version/version_tuple（+166/-…）
 src/common.rs               dir_writable_by_unprivileged、sid_is_untrusted_writer、log_exec 加 approved_by；
                             set_one_dir_acl 的 R→RX、测试加 dacl_mask_for 与执行位断言
-src/exec.rs                 writable_program_dir；修 run_as_user 过时注释
-src/server.rs               PATH 解析门、approver 传递、Deny/Confirm 审计行补 params
+src/exec.rs                 writable_program_dir；修 run_as_user 过时注释；
+                            new_job_id 加自增序号；新增 writable_cwd
+src/server.rs               PATH 解析门、approver 传递、Deny/Confirm 审计行补 params；
+                            policy_decision 加 cwd_writable
 src/consent.rs              approve/deny 加 by、.approved 转 JSON、parse_approval、take_approval 返回元组
-src/policy.rs               dev 数组收紧、构建工具 arg_forbid
+src/policy.rs               dev 数组收紧、构建工具 arg_forbid；Action::cwd() 访问器
 src/main.rs                 current_user()，approve/deny 传批准者
 CHANGELOG.md                Unreleased：Added 1、Changed 1、Fixed 3
 README.md                   exec.log 格式示例补命令本体与 approved_by
@@ -77,20 +117,23 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**219 passed / 0 failed**
-  （dev 全量复跑于 22:13 之后）。
+- `cargo test --target x86_64-pc-windows-gnu`：**223 passed / 0 failed**
+  （2026-12-05 22:38 全量复跑）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警
   （`FILE_EXECUTE` 只在测试断言里用，已挪进测试模块，否则 release 构建报 never used）。
-- 变异验证四处，均真红后还原（`还原校验: OK`）：
+- 变异验证六处，均真红后还原（`还原校验: OK`）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
   - 18 `parse_approval` 丢掉 `by` → `approve_then_replay_is_allowed_once` FAILED
   - 19 `VS_FIXEDFILEINFO` 偏移退回 `add(1)/add(2)` → 读到 `1.0.1.5`，断言 FAILED
   - 20 安装用户 `RX` 退回 `R` → `set_dir_acl_grants_execute_to_installed_user` FAILED，
     报「缺少 FILE_EXECUTE（掩码 `0x00120089`）」
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,441,064 字节，
-  2026-12-05 22:13:21，`FileVersion = 1.5.0`（改动前为空、`FileVersionRaw` 为 `0.0.0.0`），
-  SHA256 `49B670D41E1A783B540ECC22DAA158007DD2A50B2F913BF2113AFD13CE3E814D`。
-  上一版（ACL 修复前）为 `4C4FC085…B8CDE64CB`。
+  - 21 作业 ID 退回「秒-毫秒」→ `new_job_id_is_unique_within_same_millisecond` FAILED，
+    报「作业 ID 出现重复」
+  - 22 `writable_cwd` 恒 false → `writable_cwd_flags_user_writable_dir` FAILED
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,441,272 字节，
+  2026-12-05 22:39，`FileVersion = 1.5.0`，
+  SHA256 `A3B33652954892A0C89CB2ACEABD9FD51B3E83D4D642492D81FC9877EC043071`。
+  历次：ACL 修复前 `4C4FC085…B8CDE64CB`，ACL 修复后 `49B670D4…CE3E814D`。
 
 ## 未决问题
 
@@ -197,3 +240,20 @@ ahead/behind `0 0`。
 
 代码层该做的都做完了：`RX` 的 DACL 断言在临时目录上真机跑过（219 passed 里的
 `set_dir_acl_grants_execute_to_installed_user` 不是 mock），变异 20 能红。
+
+### 2026-12-05 22:40
+
+二轮扫描。改动：`src/exec.rs`（`new_job_id` 加自增序号、新增 `writable_cwd`、
+`run_as_user` 注释改写）、`src/policy.rs`（`Action::cwd()`）、`src/server.rs`
+（`policy_decision` 加 `cwd_writable`）、`README.md`（事件字段说明）、
+`CHANGELOG.md`（Added 1、Fixed 1）、`docs/测试说明.md`（223 个、exec 30→34、
+变异 21–22）。
+
+验证：223 passed / 0 failed；clippy 零告警；变异 21、22 各自真红并还原；
+release 2,441,272 字节，SHA256 `A3B33652…7EC043071`。
+
+过程中自己踩了一个测试脆弱点：`writable_cwd` 的第一版测试拿 `%TEMP%` 直接断言，
+单独跑绿、全量跑红——它走「安装用户自己可写」分支，而并行用例会改
+`CONDUIT_DATA_DIR`，`state\sid.txt` 读不到，owner 未知，分支不成立。
+改用 `icacls` 显式授 Everyone 写之后稳定。这条写进了测试说明，因为它说明
+「测试通过」在并行环境下不等于结论成立。
