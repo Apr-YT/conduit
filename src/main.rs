@@ -14,6 +14,7 @@ mod common;
 mod config;
 mod consent;
 mod exec;
+mod framing;
 mod policy;
 mod protocol;
 mod server;

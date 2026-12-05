@@ -1,5 +1,9 @@
 # Rust 构建产物（外部 CARGO_TARGET_DIR 亦已隔离，双保险）
 /target/
+/fuzz/target/
+# libFuzzer 的语料与崩溃产物属于本机调试资料，不进仓库
+/fuzz/corpus/
+/fuzz/artifacts/
 
 # 运行时生成的鉴权 / 身份产物（绝不提交）
 token.txt

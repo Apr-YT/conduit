@@ -7,6 +7,22 @@
 
 ### Added
 
+- **帧层抽出 `src/framing.rs`，补上能真正跑的 fuzz。** `FrameBody` 原本长在
+  `protocol.rs` 里，和 `PeekNamedPipe`、`CreateFileW` 这些 Win32 I/O 混在一起；
+  而它守的恰好是最贵的那个缺陷——帧头只有 4 字节，未鉴权的连接声明 16MB，
+  `read_frame_timeout` 发生在令牌校验之前，按声明长度预分配就能把 SYSTEM 服务推高。
+  更麻烦的是这层**没法 fuzz**：`cargo fuzz` 的 target 必须挂在 lib 上，项目是纯
+  bin crate；libFuzzer 需要 nightly + ASAN，而 `x86_64-pc-windows-gnu` 上没有可用的
+  sanitizer 运行时。
+  现在纯逻辑（`FrameBody`、`FRAME_CHUNK`、`declared_len`、`declared_len_ok`）独立成
+  `src/framing.rs`，不碰任何 Win32 API；`src/lib.rs` 只暴露它；fuzz target 在
+  `fuzz/fuzz_targets/framing.rs`，输入前 4 字节当帧头、其余按 `chunk_for` 切块喂入。
+  实测（WSL / Ubuntu 24.04 / nightly 1.102 / clang 17）：60 秒 12,534,130 次执行、
+  约 205k exec/s、零崩溃；累计 45 个覆盖边。变异验证：把 `new` 改回
+  `Vec::with_capacity(len)`，15 秒内产出 crash、`cargo fuzz run` exit 77。
+  代价是同一份 `framing.rs` 被 bin 与 lib 各编一次（模块很小），换来跨平台、
+  可长期复跑的护栏。
+
 - **`scripts\policy-check.ps1`：表驱动断言部署策略。** 每行 `{Name, Args, Expect}`，
   逐条跑 `explain` 并对输出正则断言，任一失配 `exit 1`。起因是同一天凭肉眼读
   `explain` 输出，把 `cmd /c winget install …` 的 `deny` 误记成 `confirm` 生效。
@@ -82,7 +98,11 @@
 
 ### Changed
 
-### Changed
+- **Windows 专属依赖移入 `[target.'cfg(windows)'.dependencies]`，并新增 `[lib]` 只暴露帧层。**
+  目的是让 `cargo build --lib` 能在 Linux 上编译，从而用 libFuzzer + ASAN 覆盖帧层
+  （`x86_64-pc-windows-gnu` 没有可用的 ASAN 运行时，Windows 上这条路走不通）。
+  Windows 侧二进制不受影响：`default-run` 与产物一致，`build.rs` 本来就按
+  `CARGO_CFG_TARGET_OS` 提前返回。
 
 - **`events.jsonl` / `exec.log` 的轮转从「只留一代」改成代数链。** 原实现改名 `.1`
   就结束，下一次轮转直接把 `.1` 覆盖掉，实际只有当前 + 一代（4MB）。`exec.log` 是

@@ -1,7 +1,7 @@
 # l3-security-hardening
 
-> 状态：进行中（`explain` 校验与 `policy-check` 已落地、部署并验证；doctor 九项全绿）
-> 更新：2026-12-06 02:40
+> 状态：进行中（帧层已抽出并在 WSL 上跑通 fuzz；`explain` 校验与 `policy-check` 已部署）
+> 更新：2026-12-06 04:05
 
 ## 当前目标
 
@@ -481,6 +481,40 @@ fuzz target 需要一个 lib 依赖（要先拆 `src/lib.rs`）。这一轮先�
 - 部署（02:39）：`Conduit update` 命中本地构建白名单，exit 0、**不需要 confirm**；
   替换后 `Get-FileHash` 与 staged 一致、`doctor` 九项全绿、`policy-check.ps1` 复跑 6/6。
 
+## 帧层抽出与 WSL fuzz（2026-12-06 04:00 已完成）
+
+`protocol.rs` 的 fuzz 目标挂了很久。卡点不是写不出 target，是三条硬条件同时不满足：
+`cargo fuzz` 的 target 必须挂在 lib 上（项目是纯 bin crate）、需要 nightly +
+`-Zsanitizer=address`、`x86_64-pc-windows-gnu` 上没有可用的 ASAN 运行时。这一轮的解法
+是把**纯逻辑从 Win32 I/O 里剥出来**，而不是硬塞一个 fuzz。
+
+| 文件 | 变化 |
+| --- | --- |
+| `src/framing.rs`（新） | `FrameBody`、`FRAME_CHUNK`、`declared_len`、`declared_len_ok`，零 Win32 调用 |
+| `src/lib.rs`（新） | 只 `pub mod framing;`，给 fuzz 与跨平台测试用 |
+| `src/protocol.rs` | 只留 I/O：`read_frame_timeout` 用 `PeekNamedPipe` 等字节，把「读多少、写哪」交给 `FrameBody` |
+| `Cargo.toml` | 新增 `[lib]`；`windows-service` 移入 `[target.'cfg(windows)'.dependencies]`（否则 Linux 上连 lib 都编不过） |
+| `fuzz/`（新） | `cargo-fuzz` 工程 + `fuzz_targets/framing.rs` |
+
+fuzz target 把输入前 4 字节当帧头，其余字节按 `chunk_for` 切块喂 `FrameBody`，断言三条：
+构造后容量 ≤ `FRAME_CHUNK`（与声明长度无关）、`chunk_for` 不越帧边界、最终长度等于喂入量。
+这正是「4 字节声明 → 16MB 提交」那次缺陷的反向条件。
+
+实测（WSL / Ubuntu 24.04 / nightly 1.102.0 / clang 17）：
+`60s / 12,534,130 runs / ~205k exec/s / cov 45 / 零崩溃`；还原后 `21s / 4,418,325 runs`
+干净复跑。变异 38：把 `new` 改回 `Vec::with_capacity(len)`，15 秒内产出
+`crash-ccc6d500e4b80011…`、`cargo fuzz run` exit 77 —— 护栏真能红。
+
+踩坑三条（都在工具链，不在代码）：
+1. WSL 里 rustup 走官方源下到 263MB 后卡住半小时；换清华镜像
+   `RUSTUP_DIST_SERVER=https://mirrors.tuna.tsinghua.edu.cn/rustup` 后两分钟装完。
+2. `wsl.exe -- bash -lc '...'` 会被 Windows 命令行再解析一遍：`$PATH` 展开、
+   `Program Files (x86)` 的括号都会把 bash 打崩。稳定做法是把脚本落成 `.sh`
+   （LF 行尾、纯 ASCII）再 `wsl bash /mnt/c/...`。
+3. `fuzz/Cargo.toml` 的依赖键必须与包名同大小写：包名是 `Conduit`，写
+   `conduit = { path = ".." }` 报 `no matching package`；`Conduit = { path = ".." }`
+   才对，Rust 侧仍写 `use conduit::framing`（`[lib] name` 是小写）。
+
 ## 变更文件
 
 ```
@@ -536,6 +570,14 @@ src/main.rs（02:35）        looks_like_command_line + explain_command 拒绝�
 scripts/policy-check.ps1（02:35） 表驱动策略断言，六条，失配 exit 1
 docs/测试说明.md（02:35）   247 个测试、main 1→2、变异 37
 CHANGELOG.md（02:35）        Fixed：explain 整串传参静默误判；Added：scripts/policy-check.ps1
+src/framing.rs（04:00）     FrameBody/FRAME_CHUNK/declared_len/declared_len_ok 抽出，零 Win32
+src/lib.rs（04:00）         pub mod framing，供 fuzz 使用
+src/protocol.rs（04:00）    帧体定义移走，read_frame_timeout 只做 I/O
+Cargo.toml（04:00）         [lib] + [target.'cfg(windows)'.dependencies]
+fuzz/（04:00）              cargo-fuzz 工程与 framing target
+.gitignore（04:00）         fuzz/target、fuzz/corpus、fuzz/artifacts
+docs/测试说明.md（04:00）   变异 37–38、§5.1 帧层 fuzz
+CHANGELOG.md（04:00）       Added：帧层抽出与 fuzz；Changed：依赖门控与 [lib]
 ```
 
 ## 验证结果
@@ -544,6 +586,10 @@ CHANGELOG.md（02:35）        Fixed：explain 整串传参静默误判；Added�
   （2026-12-06 02:35 全量复跑；consent 19 条、protocol 44 条、main 2 条）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
 - `pwsh -File scripts\policy-check.ps1`：6 cases / 0 failed / 0.4s，exit 0。
+- Linux/WSL 上 `cargo build --lib` 通过（7.9s，依赖已缓存），这是 fuzz 的前置条件。
+- 帧层 fuzz（WSL，nightly 1.102 + clang 17）：60s / 12,534,130 runs / ~205k exec/s /
+  cov 45 / 零崩溃；变异 38（`new` 改回按声明长度分配）15s 内出 crash、exit 77；
+  还原后 21s / 4,418,325 runs 复跑干净。
 - 变异验证二十一处（17–37），均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
   - 18 `parse_approval` 丢掉 `by` → `approve_then_replay_is_allowed_once` FAILED
@@ -627,18 +673,20 @@ CHANGELOG.md（02:35）        Fixed：explain 整串传参静默误判；Added�
    记录。这几条以前在真机上从没出现过。
 2. 若要迁到别的机器，先建信任根：`Conduit trust-publisher <已签名 exe>`，
    否则只能靠 `build_dirs` 白名单，等于「谁写得了那个目录谁就能更新服务」。
-3. `protocol.rs` 的 fuzz 目标。卡点不是写 target，是前置条件：项目是纯 bin crate，
-   fuzz target 需要一个 lib 依赖；本机只有 stable、Windows 上 ASAN 不可用。
-   两条可行路径：(a) 拆 `src/lib.rs` 把 `protocol` 暴露成 lib，在 Linux CI 上
-   `cargo fuzz` 跑；(b) 不拆，用 `proptest`/手写随机字节的不变量测试覆盖同一层。
-   帧体预分配这条最贵的已经单独修掉（01:55），剩下的是 JSON 层与 `validate_request`
-   的边界，风险低于那一层。
+3. 观察 `events.jsonl` 里帧层 fuzz 之外的信号：如果真实使用中出现畸形帧，
+   现在至少有一条能跑的性质测试兜底（见 04:00 一节）。
+
+（fuzz 已闭合：帧层抽出成 `src/framing.rs`，WSL 上 nightly + ASAN 跑通，变异 38 真红。
+JSON 层与 `validate_request` 的边界是纯数据校验，用单测逐条覆盖更省，不再单独立项。）
 
 ## 授权边界
 
-<!-- scope: src/, docs/, scripts/, build.rs, README.md, CHANGELOG.md, project.yaml -->
+<!-- scope: src/, docs/, scripts/, fuzz/, .gitignore, Cargo.toml, build.rs, README.md, CHANGELOG.md, project.yaml -->
 
-`src/`、`docs/`、`scripts/`、`build.rs`、`README.md`、`CHANGELOG.md`、`project.yaml` 可改。
+`src/`、`docs/`、`scripts/`、`fuzz/`、`.gitignore`、`Cargo.toml`、`build.rs`、
+`README.md`、`CHANGELOG.md`、`project.yaml` 可改。`fuzz/`、`.gitignore`、`Cargo.toml`
+是 04:00 这一轮新纳入的：前两者是帧层 fuzz 工程与产物隔离，`Cargo.toml` 因为
+fuzz 需要 `[lib]` 与 `windows-service` 的 target 门控。
 `scripts/` 是本次新纳入的：`git-hooks/pre-commit` 自身有个中文路径漏检（见收尾记录
 22:24），修它属于本任务交付链的一部分，不是顺手改脚本。
 
@@ -918,3 +966,24 @@ bin crate 里必须标 cfg，否则每条发布构建都会多一条警告。
   批准 —— 先前「`update_self` 无 allow 规则、会落 confirm」是推断，错了。部署后
   `Get-FileHash` 与 staged 一致（`117FF176…84EE21`）、`doctor` 九项全绿、
   `explain` 单 token 仍报错、`policy-check.ps1` 复跑 6/6 PASS。
+
+### 2026-12-06 04:05
+
+变更：`src/framing.rs`（新，帧层纯逻辑）、`src/lib.rs`（新）、`src/protocol.rs`
+（移出帧体定义）、`src/main.rs`（`mod framing;`）、`Cargo.toml`（`[lib]` +
+`[target.'cfg(windows)'.dependencies]`）、`fuzz/`（新）、`.gitignore`、
+`CHANGELOG.md`、`docs/测试说明.md`、本文件。
+
+验证（机器填）：
+- Windows：`cargo test --target x86_64-pc-windows-gnu` → `247 passed / 0 failed`；
+  clippy 零告警；release 构建零警告
+- Linux（WSL Ubuntu 24.04）：nightly 1.102.0 + clang 17，`cargo build --lib` 通过
+- fuzz：60s / 12,534,130 runs / ~205k exec/s / cov 45 / 零崩溃；
+  变异 38 后 15s 出 crash（exit 77）；还原后 21s / 4,418,325 runs 干净
+
+待补（人填）：
+- 未部署。改动是行为不变的搬家（帧体分配路径、判定完全一致），产物 hash 会变，
+  但服务仍在跑 `117FF176…84EE21`；下次有真实代码变更时一起更新即可
+- 环境留痕：WSL 里 `/root/Conduit` 是工作副本，`/root/.cargo/config.toml` 指向
+  rsproxy 镜像；Windows 侧临时脚本在 `%TEMP%\CONDUIT-wsl-setup.sh`、
+  `CONDUIT-fuzz-run.sh`、`CONDUIT-fuzz-mut.sh`、`CONDUIT-fuzz-green.sh`

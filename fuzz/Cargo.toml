@@ -1,0 +1,21 @@
+[package]
+name = "conduit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# 包名是大写的 Conduit，依赖键必须与包名一致；lib 的 crate 名为 `conduit`，
+# fuzz target 里用 `use conduit::framing::...`。
+Conduit = { path = ".." }
+
+[[bin]]
+name = "framing"
+path = "fuzz_targets/framing.rs"
+test = false
+doc = false
+bench = false

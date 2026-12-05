@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 
 use crate::common;
+use crate::framing::FrameBody;
 use crate::winapi_raw;
 
 /// 当前协议版本
@@ -223,56 +224,6 @@ pub fn validate_request(req: &Request) -> Result<(), String> {
     Ok(())
 }
 
-
-/// 帧体读取的最小扩容步长
-const FRAME_CHUNK: usize = 64 * 1024;
-
-/// 帧体缓冲：容量只随**实际到达**的字节增长，绝不按帧头声明的长度预分配。
-///
-/// 为什么不能按声明长度分配：帧头只有 4 字节，任何连上管道的进程都能声明
-/// `FRAME_MAX_SIZE`（16MB），而 `read_frame_timeout` 发生在令牌校验之前。
-/// 照声明长度 `vec![0u8; len]`，一个未鉴权连接就能让 SYSTEM 服务立刻提交
-/// 16MB；连几十个、每个挂到空闲超时（10s），就能把服务推到提交内存不足。
-/// 声明长度只用来判断「什么时候读完」，不决定分配多少。
-struct FrameBody {
-    buf: Vec<u8>,
-}
-
-impl FrameBody {
-    /// 首块按 `min(len, FRAME_CHUNK)` 预留，其余靠 `reserve_tail` 按实际数据增长
-    fn new(len: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(len.min(FRAME_CHUNK)),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    /// 仅测试用：用于断言「不按声明长度预分配」这个不变量
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
-        self.buf.capacity()
-    }
-
-    /// 下一次读取的块大小：`max(FRAME_CHUNK, 已到达字节数)`，即几何增长。
-    /// 固定 64KB 步长会让 16MB 帧多出 250 多次系统调用，几何增长约 9 次足够。
-    fn chunk_for(&self, remaining: usize) -> usize {
-        remaining.min(FRAME_CHUNK.max(self.buf.len()))
-    }
-
-    /// 追加 `n` 字节的空位并返回它的可写切片
-    fn reserve_tail(&mut self, n: usize) -> &mut [u8] {
-        let start = self.buf.len();
-        self.buf.resize(start + n, 0);
-        &mut self.buf[start..]
-    }
-
-    fn into_vec(self) -> Vec<u8> {
-        self.buf
-    }
-}
 
 /// 从文件（包装的管道句柄）读取一帧，采用「空闲超时」计时（毫秒）
 ///
@@ -610,6 +561,7 @@ pub fn err_response(msg: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framing::FRAME_CHUNK;
 
     #[test]
     fn image_allowed_accepts_self_and_deployed() {
