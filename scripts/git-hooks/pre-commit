@@ -49,7 +49,11 @@ while IFS= read -r f; do
     BAD="${BAD}  ${f}
 "
   fi
-done < <(git diff --cached --name-only --diff-filter=ACMR)
+# ⚠ `core.quotepath=false` 不是可选项：默认开启时 git 会把非 ASCII 路径输出成
+# `"docs/\346\265\213\350\257\225..."` 这种八进制转义串，整体带一对双引号，
+# 于是 `docs/` 这类前缀永远对不上 —— 2026-12-05 实测，`docs/测试说明.md` 明明在
+# scope 里却被判越界。中文文件名在 Windows 上很常见，这条必须固定关掉。
+done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
 
 if [ -n "$BAD" ]; then
   {
