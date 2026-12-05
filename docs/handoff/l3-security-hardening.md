@@ -532,7 +532,11 @@ project.yaml                current_task / handoff / last_reconciled
   由旧版本写入、或仍被某个句柄持有）。
 - **运维三条已全部修完**：`events.jsonl` 两代轮转（已改代数链，23:20）、超时杀进程树
   留 SYSTEM 孤儿（已改作业对象，00:25）、`pending\` 无 TTL 清扫（已补，00:35）。
-  `protocol.rs` 仍无 fuzz 目标。
+- **帧层解析失败不写审计 —— 已决定不做（2026-12-06 02:20）。** 上一轮实测的 21 次
+  畸形连接在 `events.jsonl` 里零记录。加一条按 SID 计数的 `frame_parse_flood`
+  能留下探测痕迹，但这个工具是**单机自用、不分发**：能连上管道的人先得能在这台
+  机器上跑进程，那时他面对的已经是「本机任意代码」这个威胁模型，再拿帧层探测
+  当长期威胁没有意义。不做，也不留 TODO，避免以后被当成待办反复翻出来。
 - **提交用了 `--no-verify`**：`dc55c36` 提交时 `CURRENT` 还指向已完成的
   `l2c-session-end-write`（scope 仅 `docs/, scripts/`）。本文件落地后，
   后续提交通道恢复正常。
