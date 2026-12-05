@@ -231,6 +231,28 @@
   `child_is_bound_to_kill_on_close_job` 补了绑定前的断言：`IsProcessInJob` 必须为假，
   钉住「必须显式绑定」这个前提；去掉 `SILENT_BREAKAWAY_OK` 后该断言 FAILED
   （`left: 1`）。
+- **「拒绝」不是终局，且拒绝过的请求仍显示为待确认。** 2026-12-06 首次真机跑通
+  确认通道时按顺序复现了三处：
+  1. `approve` 不检查 `.denied`，拒绝过的请求能被再批准（实测：先 deny 的
+     `pnputil /enum-drivers` 请求被 approve 后重放**真的执行了**，事后从文件里
+     看不出曾经拒绝过）。
+  2. `deny` 不删除 `.approved`，「先批准、后反悔」只是加了个标记，重放照样执行。
+  3. `pending` 列表只读 `.req.json`，已批准/已拒绝/已过期的请求全部列为
+     「待确认请求 N 条」并提示 `approve/deny`。
+  修法：`approve` 拒绝 `.denied` 在场地请求、拒绝重复批准（避免覆盖批准者）；
+  `deny` 先删 `.approved` 再写 `.denied`（记 `consent_approval_revoked` 事件）；
+  `take_approval` 遇到 `.denied` 直接跳过（纵深防御，即使批准文件是绕过 CLI 手工
+  写进去的也不放行）；`list` 只返回既未处理也未过期的请求。
+  验证：`approve_after_deny_is_refused`、`deny_revokes_existing_approval`、
+  `handwritten_approval_cannot_resurrect_denied_request`、
+  `list_excludes_processed_and_expired`。变异 34（approve 去掉 denied 检查）、
+  35（deny 不撤销批准）均 FAILED。
+- **`doctor` 的旧规则处置建议在 `default_decision=allow` 下是无效的。** 原文案让
+  人「删掉 policy.toml 里这 4 段 `[[rules]]`」。真机按它做了：删完之后 `winget install`
+  落到 `default_decision=allow`，仍然放行 —— 从「显式 allow 规则」变成「默认 allow」，
+  安全收益为零，却很容易被当成已收紧。现在有 `default_decision=allow` 时追加一行
+  警告，要求同时补 confirm 规则或收紧默认判定。本轮部署的做法就是删 4 段 allow、
+  在**同一位置**换成 4 条 `confirm-dev-*`。
 
 
 ## [1.5.0] - 2026-12-01

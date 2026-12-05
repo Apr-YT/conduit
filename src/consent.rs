@@ -255,6 +255,11 @@ pub fn take_approval(dir: &Path, action: &Action<'_>) -> Option<(String, String)
         let Ok(req) = load(dir, rid) else {
             continue;
         };
+        // 已被拒绝的请求不得被批准文件复活。`approve` 本身已经拒绝对 `.denied`
+        // 再批准，这里是纵深防御：即使批准文件是绕过 CLI 手工写下的，也不放行。
+        if pd.join(format!("{rid}.denied")).exists() {
+            continue;
+        }
         if req.expires_at_unix < now_unix() {
             let _ = std::fs::remove_file(&appr_path);
             cleanup(dir, rid);
@@ -332,11 +337,26 @@ pub fn list(dir: &Path) -> Vec<PendingRequest> {
     let Ok(rd) = std::fs::read_dir(&pd) else {
         return vec![];
     };
+    let now = now_unix();
     let mut out: Vec<PendingRequest> = rd
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".req.json"))
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-        .filter_map(|s| serde_json::from_str::<PendingRequest>(&s).ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let id = name.strip_suffix(".req.json")?;
+            // 已批准（等执行）与已拒绝的都不是「待确认」。列出来会让人以为还能
+            // 批一次 —— 2026-12-06 实测：deny 过的请求仍然显示「操作: approve」。
+            if pd.join(format!("{id}.approved")).exists() || pd.join(format!("{id}.denied")).exists()
+            {
+                return None;
+            }
+            let s = std::fs::read_to_string(e.path()).ok()?;
+            let req: PendingRequest = serde_json::from_str(&s).ok()?;
+            // 过期请求批不动（`approve` 会直接报过期），同样不算待确认
+            if req.expires_at_unix < now {
+                return None;
+            }
+            Some(req)
+        })
         .collect();
     out.sort_by_key(|r| r.created_at.clone());
     out
@@ -352,6 +372,17 @@ pub fn list(dir: &Path) -> Vec<PendingRequest> {
 /// 而批准文件在 `take_approval` 消费时即被删除，没有第二处可查。
 pub fn approve(dir: &Path, id: &str, by: &str) -> Result<PendingRequest, String> {
     let req = load(dir, id)?;
+    let pd = pending_dir(dir);
+    // 拒绝是终局：已拒绝的请求不能再批准。否则「deny → approve → 重放」会把一次
+    // 明确拒绝变成放行（2026-12-06 真机复现：deny 过的 pnputil 请求被 approve 后
+    // 重放真的执行了，事后从文件里看不出曾经拒绝过）。
+    if pd.join(format!("{id}.denied")).exists() {
+        return Err(format!("请求 {id} 已被拒绝，拒绝是终局，不能再批准"));
+    }
+    // 避免重复批准覆盖批准者与批准时刻（审计里「谁批的」会被后一次覆盖）
+    if pd.join(format!("{id}.approved")).exists() {
+        return Err(format!("请求 {id} 已批准，正在等待执行；不能重复批准"));
+    }
     if now_unix() > req.expires_at_unix {
         cleanup(dir, id);
         return Err(format!("请求 {id} 已过期，未批准"));
@@ -397,12 +428,35 @@ fn parse_approval(raw: &str) -> (String, String) {
     (raw.trim().to_string(), "unknown(旧格式)".to_string())
 }
 
-/// 拒绝一条请求
+/// 拒绝一条请求。
+///
+/// 拒绝**撤销已存在的批准**：否则「先批准、后反悔」只是加了个 `.denied` 标记，
+/// 重放到批准时照样执行 —— 那等于「拒绝」无效。实测（2026-12-06）：
+/// 已 denied 的请求被 approve 后重放真的执行了，所以两个方向都要堵。
 pub fn deny(dir: &Path, id: &str, by: &str) -> Result<(), String> {
     let req = load(dir, id)?;
-    let path = pending_dir(dir).join(format!("{id}.denied"));
+    let pd = pending_dir(dir);
+    let approved = pd.join(format!("{id}.approved"));
+    let mut revoked = false;
+    if approved.exists() {
+        std::fs::remove_file(&approved)
+            .map_err(|e| format!("撤销已有批准失败（需要管理员权限）: {e}"))?;
+        revoked = true;
+    }
+    let path = pd.join(format!("{id}.denied"));
     std::fs::write(&path, &req.request_hash)
         .map_err(|e| format!("写入拒绝失败（需要管理员权限）: {e}"))?;
+    if revoked {
+        crate::common::log_event(serde_json::json!({
+            "ts": crate::common::now_str(),
+            "type": "consent_approval_revoked",
+            "request_id": id,
+            "request_hash": req.request_hash,
+            "revoked_by": by,
+            "op": req.op,
+            "params": req.params,
+        }));
+    }
     crate::common::log_event(serde_json::json!({
         "ts": crate::common::now_str(),
         "type": "consent_denied",
@@ -626,6 +680,86 @@ mod tests {
         assert!(pending_dir(&d).join(format!("{}.denied", req.id)).exists());
         // 被拒绝的请求不得被批准使用
         assert_eq!(take_approval(&d, &a), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---------- 拒绝的终局性（2026-12-06 真机复现的缺陷）----------
+
+    #[test]
+    fn approve_after_deny_is_refused() {
+        let d = tmp("deny-then-approve");
+        let a = act("Spooler");
+        let req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+        deny(&d, &req.id, "TEST\\admin").unwrap();
+        assert!(
+            approve(&d, &req.id, "TEST\\admin").is_err(),
+            "已被拒绝的请求不能再批准 —— 否则 deny 只是加了个标记"
+        );
+        assert_eq!(take_approval(&d, &a), None, "被拒绝的请求不得被放行");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn deny_revokes_existing_approval() {
+        let d = tmp("approve-then-deny");
+        let a = act("Spooler");
+        let req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+        approve(&d, &req.id, "TEST\\admin").unwrap();
+        let pd = pending_dir(&d);
+        assert!(pd.join(format!("{}.approved", req.id)).exists());
+
+        deny(&d, &req.id, "TEST\\admin").unwrap();
+        assert!(
+            !pd.join(format!("{}.approved", req.id)).exists(),
+            "后补的拒绝必须撤销批准文件，否则重放照样执行"
+        );
+        assert_eq!(
+            take_approval(&d, &a),
+            None,
+            "批准被撤销后重放不得执行"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn handwritten_approval_cannot_resurrect_denied_request() {
+        // 绕过 CLI 手工放一份 .approved（更早版本的批准文件、或有人直接写文件）
+        let d = tmp("resurrect");
+        let a = act("Spooler");
+        let req = create(&d, "u", 1, &a, Some("Spooler"), 60, None).unwrap();
+        let pd = pending_dir(&d);
+        std::fs::write(pd.join(format!("{}.denied", req.id)), &req.request_hash).unwrap();
+        std::fs::write(pd.join(format!("{}.approved", req.id)), &req.request_hash).unwrap();
+        assert_eq!(
+            take_approval(&d, &a),
+            None,
+            ".denied 在场时，即使批准文件存在也不得消费（纵深防御）"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn list_excludes_processed_and_expired() {
+        let d = tmp("list-filter");
+        let approved = create(&d, "u", 1, &act("Spooler"), Some("Spooler"), 60, None).unwrap();
+        approve(&d, &approved.id, "TEST\\admin").unwrap();
+        let denied = create(&d, "u", 2, &act("Print Spooler"), Some("Print Spooler"), 60, None)
+            .unwrap();
+        deny(&d, &denied.id, "TEST\\admin").unwrap();
+        let fresh = create(&d, "u", 3, &act("Fax"), Some("Fax"), 60, None).unwrap();
+        let mut expired =
+            create(&d, "u", 4, &act("Spooler Service"), Some("Spooler Service"), 60, None)
+                .unwrap();
+        expired.expires_at_unix = now_unix() - 1;
+        std::fs::write(
+            pending_dir(&d).join(format!("{}.req.json", expired.id)),
+            serde_json::to_vec(&expired).unwrap(),
+        )
+        .unwrap();
+
+        let l = list(&d);
+        assert_eq!(l.len(), 1, "只应列出真正待确认的一条，实得 {:?}", l.iter().map(|r| &r.id).collect::<Vec<_>>());
+        assert_eq!(l[0].id, fresh.id);
         let _ = std::fs::remove_dir_all(&d);
     }
 

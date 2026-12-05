@@ -2242,7 +2242,18 @@ fn doctor() -> Result<(), String> {
                 println!("            {id}");
             }
             println!("            后果：对应的包管理器/驱动安装仍会自动放行，不走确认");
-            println!("            处置：删掉 policy.toml 里这 {} 段 [[rules]]（rules.d 覆盖不了 allow）", stale.len());
+            println!(
+                "            处置：删掉 policy.toml 里这 {} 段 [[rules]]（rules.d 覆盖不了 allow）",
+                stale.len()
+            );
+            // 删掉 allow 规则只是「不再命中 allow」，判定会继续往下走。
+            // 2026-12-06 真机实测：本机 default_decision=allow，四条删完之后
+            // `winget install` 落到 default 仍然 allow —— 看着收紧了，实际零效果。
+            // 建议必须跟着默认判定走，否则运维照做只得到安全感的错觉。
+            if matches!(eff.policy.file.default_decision, policy::Decision::Allow) {
+                println!("            ⚠ 只删不够：default_decision=allow，删完后这些程序会落到默认放行");
+                println!("              同时补 confirm 规则（如 confirm-dev-winget），或收紧 default_decision");
+            }
             warnings += 1;
         }
     }

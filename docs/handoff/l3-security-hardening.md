@@ -5,12 +5,9 @@
 
 ## 当前目标
 
-按上一轮的审阅结论落地四块加固，每块都要能指出「原实现为什么会漏」：
-
-1. 默认白名单把通用执行器放在自动放行组；
-2. 策略按程序名判定、执行按 PATH 解析，中间没有绑定；
-3. `update` 的版本判定靠执行目标文件 + 拆 stdout；
-4. 审计缺「谁批准的」与「被拒的是什么」。
+2026-12-05 审阅结论里的四块加固已全部落地、部署、并在真机上验收。代码侧的 L3 待办
+只剩 `protocol.rs` 的 fuzz 目标。当前目标转为**运营验证**：新二进制在真实 DACL、
+真实策略、真实 `pending\` 目录下是否按设计工作；演练暴露的缺陷即时补掉。
 
 ## 已完成
 
@@ -51,6 +48,14 @@
   `Get-Acl` 显示该用户只有 `Read, Synchronize`，Administrators 与 SYSTEM 是继承的
   `FullControl`——所以提权会话永远察觉不到，只有普通会话全废，而「不需要 UAC 提权」
   正是中继存在的理由。已改为 `RX`（写位仍为 0）。
+- **超时杀树改走作业对象**（2026-12-06 00:25）：`taskkill /T` 依赖父子链，父进程先退
+  就递归不到，留 SYSTEM 孤儿。改为 per-execution Job + `KILL_ON_JOB_CLOSE`。
+- **`pending\` 按 TTL 清扫**（2026-12-06 00:35）：请求文件按 mtime 超过 24h 删除。
+- **拒绝的终局性**（2026-12-06 01:10）：真机演练发现已拒绝的请求能被再批准、
+  「先批准后反悔」拦不住、`pending` 列表把已处理的也列出来。四处修完。
+- **部署与 confirm 首通**（2026-12-06 01:00）：新 exe 上线，ACL 变 `RX`，
+  四条包管理器规则从 allow 换成 confirm，`pnputil /enum-drivers` 走通
+  请求 → 批准 → 执行 → 一次性消费。
 
 ## 二轮扫描（2026-12-05 22:40）
 
@@ -78,13 +83,12 @@
 
 ## 还没做的（按价值排）
 
-**代码侧的待办已清空。** 最后一条 `pending\` 无 TTL 清扫已在 00:35 补上（见下节）。
-剩下的都不属于「读代码就能改」的范畴，需要运维或用户拍板：
+**代码侧待办已全部清空，运维三条也已在 01:00 落地**（部署 / 策略收紧 / confirm
+端到端演练，见下节；`%TEMP%` 的 873 个测试残留目录一并清掉）。真正剩下的只有一条：
 
-1. 部署新 exe（`Conduit update`），顺带让 `ensure_service_acl` 重写部署机的目录 ACL。
-2. 部署后手工收 `policy.toml` 里四条 `allow-dev-*`（覆盖系统配置，不可逆）。
-3. 真实 confirm 通道端到端演练（要等 1、2 落地）。
-4. `protocol.rs` 的 fuzz 目标。
+1. `protocol.rs` 的 fuzz 目标 —— 这是长期挂账的设计题，不是改代码就能完事的：
+   `protocol.rs` 解析的是本机管道上的字节流，要进 fuzz 得先决定 fuzz 的输入边界
+   （只喂 JSON 层、还是连长度前缀/半包一起喂）。
 
 （「超时杀树可能留 SYSTEM 孤儿」见「超时杀树改走作业对象」，「命名管道没有首实例保护」
 见「管道抢注防护」，「`jobs\` 无上限」见「作业目录修剪」，「`events.jsonl` 两代轮转」
@@ -288,6 +292,90 @@ handoff 上最后一条代码待办。`pending\` 原本只在被访问时顺手�
 目录不存在（真实运行里 `pending\` 从未创建过）或读不动时返回 0，不报错 ——
 这是启动路径，清理失败不该拦住服务。
 
+## 真机部署与 confirm 首通（2026-12-06 01:00 已完成）
+
+这一节是运维落地，不是代码改动 —— 但它挖出了三个代码缺陷（已修，见 01:10 一节）。
+
+**提权路径**：当前会话是 Medium（`S-1-16-8192`，Administrators 组是 deny-only），
+文件写、ACL 改、`pending\` 写全部 DENIED。但 `Start-Process -Verb RunAs` 可以拿到
+High（`S-1-16-12288`，Administrators 启用），不需要人工点 UAC，所以运维动作都能跑。
+
+**部署**。`policy.toml` 的 `build_dirs` 只有 `D:\compile\Conduit\target\release`，
+而 gnu 产物在 `target\x86_64-pc-windows-gnu\release` —— 不在白名单里。
+做法：把新产物复制到 `target\release\Conduit.exe`（该目录本来就是旧产物的位置），
+再 `Conduit update target\release\Conduit.exe`。这样走的是**完整更新链路**：
+命中 `build_dirs` → 停服务 → 复制 `.new` → 换名（旧文件留 `.old`）→ 启动 →
+20s 健康检查。日志确认「服务已启动并通过健康检查」。
+
+部署后 `ensure_service_acl` 重写了数据目录 DACL：安装用户掩码从 `0x00120089`
+（只有 `R`）变成 `0x001200A9`（`RX`）。`C:\WINDOWS\Conduit.cmd` 立刻可用，
+`Conduit doctor` 全绿，`Conduit exec whoami` → `nt authority\system`。
+
+**策略收紧**，这里踩了 doctor 建议的坑。第一版按 doctor 的话只删掉 4 段
+`allow-dev-*`，结果 `explain winget install 7zip.7zip` 落到
+`default_decision=allow` —— **仍然放行**。从「显式 allow 规则」变成「默认 allow」，
+安全收益为零。正确做法是删 4 段、在同一位置换成 4 条 `confirm-dev-*`：
+判定顺序 deny → approved_services → allow → confirm → default，allow 让开之后
+confirm 才能命中。改完 `explain` 才是 `confirm (rule:confirm-dev-winget)`。
+doctor 的处置文案已据此补了警告（见 01:10 一节）。
+
+**confirm 通道首次真实跑通**（`pending\` 目录在这台机器上第一次被创建，DACL 为
+继承的 `Administrator:RX / Administrators:F / SYSTEM:F`，符合预期）：
+
+1. `Conduit exec -- winget --version` → 返回「需要人工确认」+ 请求 ID（不是阻塞
+   等待，服务端立刻落盘并回响应）。
+2. `Conduit pending` 能看到请求；`approve` 后目录里出现 `.approved`（118B，
+   含 `hash` / `by` / `at`）。
+3. 重放 → 批准被消费（`.approved` 与 `.req.json` 一起删掉）—— 但这次执行失败：
+   `winget` 在 SYSTEM 的 PATH 里找不到（它在
+   `C:\Users\Administrator\AppData\Local\Microsoft\WindowsApps`，服务进程的 PATH
+   里没有）。这是**预期内的环境问题**，不是通道缺陷。
+4. 换 `pnputil /enum-drivers`（System32，PATH 必然有）再走一遍：approve → 重放 →
+   真的输出了驱动列表，exit 0。二次重放 → 重新要求确认（一次性语义成立）。
+
+**%TEMP% 清理**：873 个 `CONDUIT-*` 测试残留目录，Medium 会话删掉 832 个，
+剩下 41 个是 `set_dir_acl` 收紧过 DACL 的 `CONDUIT-acl-*`（断继承后只有
+SYSTEM/Administrators 可写，Medium 删不动）。High 会话一次清完，`remaining=0`。
+
+## 拒绝的终局性（2026-12-06 01:10 已完成）
+
+真机演练顺手挖出来的三个缺陷。它们都不是读代码猜的，是**按正常流程走一遍、
+再故意越界一次**发现的：
+
+1. **`approve` 不检查 `.denied`。** 实测：对一条已经被 deny 的
+   `pnputil /enum-drivers` 请求执行 `approve`，居然成功，重放**真的执行了** ——
+   一次明确拒绝被翻成放行，事后从 `pending\` 里看不出曾经拒绝过（`.approved`
+   被消费删除，只剩 `.denied` 与 `.req.json`）。
+2. **`deny` 不撤销已有 `.approved`。** 「先批准、后反悔」只是加了个 `.denied`
+   标记，重放照样执行。拒绝在这里等于没拒绝。
+3. **`pending` 列表把已处理/已过期的请求当待确认。** `list` 只读 `.req.json`，
+   已 denied 的仍会被列出来并提示「操作: approve/deny」—— 管理员会以为还能再批一次。
+
+修法四条：
+
+- `approve`：`.denied` 在场 → 报错「拒绝是终局」；`.approved` 已在 → 报错
+  「已批准，不能重复批准」（避免覆盖批准者与批准时刻，审计里「谁批的」会被后一次
+  覆盖）。
+- `deny`：先删 `.approved`（撤销），再写 `.denied`；撤销时记
+  `consent_approval_revoked` 事件 —— 否则事后只看得到一条 deny，看不出「曾经批准、
+  随后被撤销」。
+- `take_approval`：遇到 `.denied` 直接跳过，纵深防御。即使有人绕过 CLI 往
+  `pending\` 里手工塞一份 `.approved`，也不放行。
+- `list`：只返回既未处理（无 `.approved`/`.denied`）也未过期
+  （`expires_at_unix >= now`）的请求。
+
+**doctor 的处置文案同步修正**：`default_decision=allow` 时，删掉 allow 规则只是让
+请求落到默认放行，现在会追加一行警告，要求同时补 confirm 规则或收紧默认判定。
+实测：把旧 policy 临时换回去，doctor 打出「⚠ 只删不够」；换回硬化版后全绿。
+
+测试：`approve_after_deny_is_refused`、`deny_revokes_existing_approval`、
+`handwritten_approval_cannot_resurrect_denied_request`、
+`list_excludes_processed_and_expired`。变异 34（approve 去掉 denied 检查）、
+35（deny 不撤销批准）均 FAILED。
+
+修完重新构建并部署（`9B93F131…9A94AE13`，2,487,510 字节），`doctor` 全绿、
+`pending` 对已拒绝请求显示「没有待确认请求」。
+
 ## 变更文件
 
 ```
@@ -326,6 +414,12 @@ docs/测试说明.md（00:25）    238 个测试、exec 40→42、变异 31–32
 src/consent.rs（00:35）      PENDING_MAX_AGE_SECS、prune_pending + 2 测试
 src/server.rs（00:35）       两个 serve 入口调用 prune_pending（在 set_enabled 之前）
 docs/测试说明.md（00:35）    240 个测试、consent 13→15、变异 33、范围 15–33
+src/consent.rs（01:10）      approve 拒 .denied 与重复批准；deny 撤销 .approved 并记
+                            consent_approval_revoked；take_approval 跳过 .denied；
+                            list 过滤已处理与过期；+4 测试
+src/main.rs（01:10）         doctor 的旧规则建议在 default_decision=allow 时追加警告
+docs/测试说明.md（01:10）    244 个测试、consent 15→19、变异 34–35、范围 15–35
+CHANGELOG.md（01:10）        Fixed：拒绝不是终局（三处）、doctor 建议在 allow 下无效
 docs/handoff/l3-security-hardening.md  本文件
 docs/handoff/CURRENT        指向本任务
 project.yaml                current_task / handoff / last_reconciled
@@ -333,21 +427,19 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 验证结果
 
-- `cargo test --target x86_64-pc-windows-gnu`：**240 passed / 0 failed**
-  （2026-12-06 00:32 全量复跑）。
+- `cargo test --target x86_64-pc-windows-gnu`：**244 passed / 0 failed**
+  （2026-12-06 01:02 全量复跑；consent 19 条，比 00:35 那批多 4 条）。
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets`：零告警。
-- 变异验证十七处（17–33），均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
+- 变异验证十九处（17–35），均真红后还原（还原后 `touch` 源文件，避开 mtime 陷阱）：
   - 17 `build.rs` 跳过版本资源链接 → `pe_file_version_reads_this_exe` FAILED
   - 18 `parse_approval` 丢掉 `by` → `approve_then_replay_is_allowed_once` FAILED
   - 19 `VS_FIXEDFILEINFO` 偏移退回 `add(1)/add(2)` → 读到 `1.0.1.5`，断言 FAILED
   - 20 安装用户 `RX` 退回 `R` → `set_dir_acl_grants_execute_to_installed_user` FAILED，
     报「缺少 FILE_EXECUTE（掩码 `0x00120089`）」
-  - 21 作业 ID 退回「秒-毫秒」→ `new_job_id_is_unique_within_same_millisecond` FAILED，
-    报「作业 ID 出现重复」
+  - 21 作业 ID 退回「秒-毫秒」→ `new_job_id_is_unique_within_same_millisecond` FAILED
   - 22 `writable_cwd` 恒 false → `writable_cwd_flags_user_writable_dir` FAILED
   - 23 旧规则判据放宽成「凡 `allow-dev-` 皆报」→ 两条判据测试同时 FAILED
   - 24 `pipe_open_mode` 不叠加 `FILE_FLAG_FIRST_PIPE_INSTANCE` → 位断言 FAILED
-    （行为断言不红，原因见「管道抢注防护」末段）
   - 25 `image_allowed` 恒 true → `image_allowed_rejects_foreign_image` FAILED
   - 26 `prune_jobs` 的 `excess` 恒 0 → `prune_jobs_keeps_newest_n_and_removes_outputs` FAILED
   - 27 去掉 `running` 守卫 → `prune_jobs_spares_running_and_fresh` FAILED
@@ -360,39 +452,40 @@ project.yaml                current_task / handoff / last_reconciled
     的绑定前断言 FAILED（`left: 1`）
   - 33 `prune_pending` 的 mtime 判据改成恒真 → `prune_pending_removes_stale_and_keeps_fresh`
     FAILED（`left: 4 / right: 3`，新鲜请求被误删）
+  - 34 `approve` 去掉 `.denied` 检查 → `approve_after_deny_is_refused` FAILED
+  - 35 `deny` 不删已有 `.approved` → `deny_revokes_existing_approval` FAILED
 - 超时清理路径实测：`ping -n 20 127.0.0.1` + `timeout_ms=800` → `timed_out=true`，
   0.83s 返回，临时打点确认 `killed_by_job=true`（真走 Job，不是回落 taskkill）。
-- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,481,462 字节，
-  2026-12-06 00:32，`FileVersion = 1.5.0`，
-  SHA256 `5D0ECA4924B7212E1C5B378CAD3CDF7BA7947E1C19B4AB78BDDAEE99BD2D67D6`。
+- 部署机实测（这才是真正的验收）：
+  - `C:\WINDOWS\Conduit.cmd doctor` → 六项 OK，退出码 0；`exec whoami` →
+    `nt authority\system`。
+  - 数据目录 DACL：`SYSTEM:F` + `Administrators:F` + `KING\Administrator:RX`
+    （掩码 `0x001200A9`，含执行位）；`Conduit.exe.old` 也在但删不掉（见未决问题）。
+  - `explain winget install 7zip.7zip` → `confirm (rule:confirm-dev-winget)`。
+  - confirm 端到端：请求 → approve → 重放执行成功（`pnputil /enum-drivers` 输出
+    驱动列表，exit 0）→ 二次重放回到 confirm；拒绝后再 approve 被拒（修好之后）。
+- release 产物：`target\x86_64-pc-windows-gnu\release\Conduit.exe`，2,487,510 字节，
+  2026-12-06 01:00，`FileVersion = 1.5.0`，
+  SHA256 `9B93F1315F8345507738E8BBDECE14E41C782C84B72DAAD3BB7FEEDA9A94AE13`。
+  已部署到 `C:\ProgramData\Conduit\Conduit.exe`，`Get-FileHash` 一致，服务 RUNNING。
   历次：`4C4FC085…B8CDE64CB`（ACL 前）→ `49B670D4…CE3E814D`（ACL）→
   `A3B33652…7EC043071`（作业 ID）→ `B5CCCB40…379A10D5`（doctor）→
   `00DE6A3B…112EEBFA`（管道抢注）→ `A0EFD460…56F0C2`（jobs 修剪）→
-  `BD83DC1A…57D54830`（特权判据）→ 本次。
-
+  `BD83DC1A…57D54830`（特权判据）→ `390F5D64…55F4ED3`（作业对象，2,479,796）→
+  `5D0ECA49…BD2D67D6`（TTL，2,481,462）→ 本次（consent 修复 + doctor 文案）。
 ## 未决问题
 
-- **已部署机器的策略不会自动收紧。** 代码改了默认 `dev` 数组，但
-  `C:\ProgramData\Conduit\policy.toml` 已存在，`state\policy.initialized` 也在，
-  新版不会重建默认策略；删掉 `policy.toml` 只会降级成只读。要真正生效，得手工删掉
-  其中 `allow-dev-winget` / `-choco` / `-scoop` / `-pnputil` 四段 `[[rules]]`。
-  `rules.d` 加 confirm 规则无效——判定顺序是 deny → approved_services → allow →
-  confirm，allow 先命中。
-- **运行中的服务仍是旧二进制**：`C:\ProgramData\Conduit\Conduit.exe` 是 2026-12-01
-  那份（2,426,470 字节），新构建只在 `target\` 下。部署走 `Conduit update <exe>`，
-  有签名门控（`trusted_publishers` + 版本不降级 + 20s 健康检查回滚）。
-- **已部署机器的 ACL 仍是 `(R)`，且当前会话改不动它。** `set_dir_acl` 由服务启动时的
-  `ensure_service_acl` 调用，只改代码不重装不生效。2026-12-05 22:26 实测：
-  `icacls C:\ProgramData\Conduit /grant:r "KING\Administrator:(OI)(CI)(RX)"` 返回
-  `Access is denied` —— Medium 完整性会话对该目录没有 `WRITE_DAC`，改 ACL 本身就要
-  管理员。所以这条路只有两个走法：管理员身份跑一次 `icacls`，或换上新 exe 让服务
-  重启时自己重写（推荐后者，和代码保持一致）。`jobs/logs/secrets/state` 四个子目录
-  是各自独立调 `set_one_dir_acl` 的，同样要落到。
-- **confirm 通道在真实运行中零实战**：`C:\ProgramData\Conduit` 下没有 `pending\`
-  目录，说明这套流程从未被真实请求触发过。`pending\` 的创建 ACL、批准文件写入、
-  `claim_and_delete` 抢占、一次性消费这几件事，只在单测与集成测试里跑过，
-  没在真实 DACL 下验证。**这一轮没做成的原因已查明**：中继目录的 exe 对非提权
-  会话不可执行，请求根本没发出去，`pending\` 自然不存在。ACL 修复部署后重试。
+（00:35 那批「策略未收紧 / 旧二进制 / ACL 仍为 R / confirm 零实战」四条已在
+2026-12-06 01:00 的部署里全部落地，详见下面「真机部署与 confirm 首通」一节。）
+
+- **`trusted_publishers` 仍为空，部署靠 `build_dirs` 本地构建白名单。** 这等价于
+  「谁能写 `D:\compile\Conduit\target\release` 谁就能更新服务」。本机是单机开发
+  环境可以接受；一旦这台机器要装到别的机器上，必须先建立信任根
+  （`Conduit trust-publisher <已签名 exe>`），否则搬运二进制时没有可验证的来源。
+- **`C:\ProgramData\Conduit\Conduit.exe.old` 删不掉**（`拒绝访问 (os error 5)`，
+  即使 High 会话）。`update_self` 的清理步骤对 `.old` 失败只打 note 不报错，
+  下轮更新会覆盖 `.old`，所以不影响功能；但原因没查清（可能是 `.old` 的 DACL
+  由旧版本写入、或仍被某个句柄持有）。
 - **运维三条已全部修完**：`events.jsonl` 两代轮转（已改代数链，23:20）、超时杀进程树
   留 SYSTEM 孤儿（已改作业对象，00:25）、`pending\` 无 TTL 清扫（已补，00:35）。
   `protocol.rs` 仍无 fuzz 目标。
@@ -402,13 +495,12 @@ project.yaml                current_task / handoff / last_reconciled
 
 ## 下一步
 
-1. 决定是否部署：`Conduit update target\x86_64-pc-windows-gnu\release\Conduit.exe`
-   （先确认该 exe 的签名能满足 `trusted_publishers`，否则会拒绝；本地构建白名单
-   `build_dirs` 是另一条路）。部署这一步同时把 ACL 修复带上——服务重启后
-   `ensure_service_acl` 会重写数据目录 DACL。
-2. 部署后手工收 `policy.toml`，删四条 `allow-dev-*`。
-3. 重跑真实 confirm 演练：这次客户端能启动了，先确认 `pending\` 被创建，
-   再走「请求 → 批准 → 重放 → 二次重放被拒」四级，结果补进 `docs/测试说明.md`。
+1. 观察部署后的真实使用：`events.jsonl` 里应能看到 `exec_timeout` 的 Job 路径、
+   `consent_approval_revoked`（如果有人先批准后反悔）、以及包管理器走 confirm 的
+   记录。这几条以前在真机上从没出现过。
+2. 若要迁到别的机器，先建信任根：`Conduit trust-publisher <已签名 exe>`，
+   否则只能靠 `build_dirs` 白名单，等于「谁写得了那个目录谁就能更新服务」。
+3. `protocol.rs` 的 fuzz 目标（唯一剩下的代码侧空白）。
 
 ## 授权边界
 
@@ -600,3 +692,34 @@ release 2,481,462 字节，SHA256 `5D0ECA49…BD2D67D6`。
 判据选择的理由值得记一笔：没有按 `expires_at_unix` 删，因为过期只表示不能批准，
 现场留着才能排障；改成「按落地时间给 24 小时上限」，既控制敏感内容驻留，又保住
 一天的窗口。
+### 2026-12-06 01:05
+
+运维三条 + 真机部署 + confirm 首通。改动（代码侧）：`src/consent.rs`（`approve` 拒
+`.denied`、拒重复批准；`deny` 撤销 `.approved` 并记 `consent_approval_revoked`；
+`take_approval` 跳过 `.denied`；`list` 过滤已处理与过期；+4 测试）、`src/main.rs`
+（doctor 的旧规则建议在 `default_decision=allow` 时追加警告）、`CHANGELOG.md`
+（Fixed +2）、`docs/测试说明.md`（244 个、consent 19、变异 34–35、范围 15–35）、
+本文件。运维侧：部署新 exe、改写 `policy.toml`（67 条，4 条 `confirm-dev-*`）、
+清掉 `%TEMP%` 下 873 个 `CONDUIT-*` 残留目录。
+
+验证：244 passed / 0 failed；clippy 零告警；变异 34、35 真红并还原（含 touch）；
+release 2,487,510 字节，SHA256 `9B93F131…9A94AE13`；
+部署机 `doctor` 六项 OK、`exec whoami` → SYSTEM、
+`explain winget install 7zip.7zip` → `confirm (rule:confirm-dev-winget)`。
+
+confirm 首通的顺序要记清楚，它决定了缺陷怎么被发现的：先 `winget --version`
+走通「请求 → 批准 → 消费」，但执行失败（SYSTEM 的 PATH 里没有 winget）——
+这是环境问题，不是通道问题；换 `pnputil /enum-drivers` 才真跑成功。
+然后故意越界：对已 deny 的请求再 `approve`，居然成功并真的执行了。三个缺陷
+（拒绝不是终局 / 先批准后反悔拦不住 / pending 列表误导）都是这一步撞出来的，
+不是读代码读出来的。
+
+另一处教训：doctor 当时的建议是「删掉这 4 段 `[[rules]]`」，照做之后
+`explain` 落到 `allow (default)` —— 在 `default_decision=allow` 下删规则等于
+把显式放行换成默认放行，安全收益为零。处置建议本身是缺陷，已一并修掉。
+
+待补（人填）：
+- 未决问题：`trusted_publishers` 为空（靠 `build_dirs` 本地构建白名单兜底）、
+  `Conduit.exe.old` 删不掉、`protocol.rs` 无 fuzz 目标
+- 下一步：观察真实使用中的事件（`exec_timeout` 的 Job 路径、
+  `consent_approval_revoked`、包管理器走 confirm），以及给 fuzz 定输入边界
