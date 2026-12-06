@@ -5,7 +5,16 @@
 
 ## [Unreleased]
 
-（暂无待发布内容）
+### Added
+
+- **CI 补上格式与静态检查（`.github/workflows/ci.yml`）。** 现有的 `build-gnu` job
+  只做 `build.sh` + `cargo test`，`rustfmt` 差异和 clippy 告警都拦不住——而正是
+  这类问题曾长期潜伏（rustfmt 组件没装、153 处差异无人发现）。现在在构建之后加两步：
+  `cargo fmt --check`，以及
+  `cargo clippy --release --target x86_64-pc-windows-gnu --all-targets -- -D warnings`。
+  两步放在 gnu job 而不是 msvc job：gnu 与本机 target 一致，本地已验证零差异、零告警，
+  CI 结论可直接对照；msvc 路径没在本机验过 clippy，不拿它当门禁。clippy 排在 build
+  之后，复用已编译依赖，增量耗时很小。
 
 ## [1.6.0] - 2026-12-06
 

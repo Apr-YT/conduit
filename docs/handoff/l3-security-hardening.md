@@ -682,7 +682,7 @@ JSON 层与 `validate_request` 的边界是纯数据校验，用单测逐条覆�
 
 ## 授权边界
 
-<!-- scope: src/, docs/, scripts/, fuzz/, .gitignore, Cargo.toml, Cargo.lock, build.rs, README.md, CHANGELOG.md, project.yaml -->
+<!-- scope: src/, docs/, scripts/, fuzz/, .github/, .gitignore, Cargo.toml, Cargo.lock, build.rs, README.md, CHANGELOG.md, project.yaml -->
 
 `src/`、`docs/`、`scripts/`、`fuzz/`、`.gitignore`、`Cargo.toml`、`build.rs`、
 `README.md`、`CHANGELOG.md`、`project.yaml` 可改。`fuzz/`、`.gitignore`、`Cargo.toml`
@@ -1136,3 +1136,24 @@ FileVersion 1.5.0。`update` 走 `build_dirs` 白名单，exit 0，没有落 con
 
 遗留：`Conduit.exe.old` 仍在（删不掉，不影响运行）；「启动到可连接 3.1 秒」没查原因
 （`pending\` 修剪、策略加载、ACL 校验都排在建管道之前），先按已知行为记录。
+
+### 2026-12-06 CI 门禁
+
+用户要求「添加 ci」，平台选定 GitHub Actions。仓库里已有一份 `.github/workflows/ci.yml`
+（提交 `db78532`），两个 job：`build-msvc`、`build-gnu`，都是 windows-latest，分别走
+`build.ps1` / `build.sh` 出 release 并上传 artifact —— 但两个 job 都只 build + test，
+格式和 clippy 一路放行。
+
+变更：在 `build-gnu` 的 `Build (release, via build.sh)` 之后、`Test` 之前插入两步：
+`cargo fmt --check`，`cargo clippy --release --target x86_64-pc-windows-gnu --all-targets
+-- -D warnings`。放 gnu job 而不是 msvc job 的理由是可验证性：gnu 与本机 target 一致，
+本地跑过零差异、零告警；本机只装了 gnu target、没有 MSVC 链接器，msvc 的 clippy 结果
+无法本地核对，不拿它当门禁。clippy 排在 build 之后，复用已编译依赖。
+
+同步：本文件 scope 行加 `.github/`（否则 pre-commit 的 scope 检查会拦下这次提交）；
+`CHANGELOG.md` 在 `[Unreleased]` 下记 Added 一条。
+
+验证：
+- `actionlint 1.7.7` 校验整份 workflow → 0 问题、exit 0
+- workflow 是否真正触发不在本地能力范围内：Gitee 仓库不触发 GitHub Actions，
+  需要仓库镜像到 GitHub 后看首次运行

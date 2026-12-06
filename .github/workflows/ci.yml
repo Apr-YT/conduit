@@ -109,6 +109,17 @@ jobs:
         shell: bash
         run: bash build.sh
 
+      # 格式与静态检查放在 gnu job: 这个 target 与作者本机一致, 本地已验证零差异/
+      # 零告警, CI 结论可直接对照。msvc job 未在本机环境验证过 clippy 结果, 不放这里。
+      # 之前 rustfmt 组件长期没装, 153 处差异没人发现 —— 这道门就是为了不再发生。
+      - name: Format check (rustfmt)
+        shell: bash
+        run: cargo fmt --check
+
+      - name: Lint (clippy, all targets, warnings are errors)
+        shell: bash
+        run: cargo clippy --release --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+
       - name: Test
         shell: bash
         run: cargo test --release --target x86_64-pc-windows-gnu
