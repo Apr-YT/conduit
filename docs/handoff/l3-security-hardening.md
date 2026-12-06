@@ -2,7 +2,7 @@
 
 > 状态：进行中（帧层已抽出并在 WSL 上跑通 fuzz；`explain` 校验与 `policy-check` 已部署；
 > 格式检查已并入 `scripts\test.ps1`；八条错写成 allow 的 confirm 规则已修正；默认判定按用户选择改为 allow）
-> 更新：2026-12-06 06:22
+> 更新：2026-12-06 06:51
 
 ## 当前目标
 
@@ -682,7 +682,7 @@ JSON 层与 `validate_request` 的边界是纯数据校验，用单测逐条覆�
 
 ## 授权边界
 
-<!-- scope: src/, docs/, scripts/, fuzz/, .gitignore, Cargo.toml, build.rs, README.md, CHANGELOG.md, project.yaml -->
+<!-- scope: src/, docs/, scripts/, fuzz/, .gitignore, Cargo.toml, Cargo.lock, build.rs, README.md, CHANGELOG.md, project.yaml -->
 
 `src/`、`docs/`、`scripts/`、`fuzz/`、`.gitignore`、`Cargo.toml`、`build.rs`、
 `README.md`、`CHANGELOG.md`、`project.yaml` 可改。`fuzz/`、`.gitignore`、`Cargo.toml`
@@ -1111,3 +1111,28 @@ FileVersion 1.5.0。`update` 走 `build_dirs` 白名单，exit 0，没有落 con
 
 遗留：`Conduit.exe.old` 仍在（旧问题，删不掉，不影响运行）；版本号未动，仍 1.5.0
 （`CHANGELOG` 里 `1.0.0` 已在 2026-10-04 用过，降号会重名，等用户确定新号）。
+
+### 2026-12-06 06:51
+
+变更：`Cargo.toml` / `Cargo.lock` 1.5.0 → 1.6.0；`CHANGELOG.md` 把 `[Unreleased]`
+收成 `## [1.6.0] - 2026-12-06`；`src/main.rs` 修 `doctor` 管道检查的假红；本文件。
+
+实情 1（版本）：用户确认按 1.6.0 走——仓库里 `1.0.0` 已在 2026-10-04 用过，降号会
+重名。构建 `7DDF3B98BB64D5FE761C627B1F7882F94BB232DF931599D12AC3A5E7B8E64D99`，
+2,489,542 字节，FileVersion 1.6.0，`update` exit 0，盘上 hash 与构建产物逐位一致。
+
+实情 2（假红）：`update` 后立刻 `doctor` 稳定报 `FAIL 管道 … 不存在`，两秒后再跑就
+全绿。实测 `sc start` → 管道可连接 **约 3.1 秒**，这段里 SCM 已把服务标成 RUNNING。
+原实现只探查 1 ms，等于每次更新后都给人看一次红。改为：仅当
+`service::query_status()` 为 Running 且错误是 `ERROR_FILE_NOT_FOUND` 时重试，
+上限 5 s（25 × 200 ms）。
+
+验证（机器填）：
+- `update` 后立刻 `doctor` → `OK 管道 可连接`、结论全绿、exit 0，耗时 2,697 ms
+- `sc stop` 后 `doctor` → 76 ms 内 `FAIL 管道`、exit 1（没有无谓等 5 s）
+- `sc start` 后 4 s `doctor` → 全绿
+- 247 测试通过；`cargo fmt --check` 零差异；clippy 零告警
+- `policy-check.ps1` 13 例 PASS；`pending` 空
+
+遗留：`Conduit.exe.old` 仍在（删不掉，不影响运行）；「启动到可连接 3.1 秒」没查原因
+（`pending\` 修剪、策略加载、ACL 校验都排在建管道之前），先按已知行为记录。

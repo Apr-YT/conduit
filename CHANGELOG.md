@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+（暂无待发布内容）
+
+## [1.6.0] - 2026-12-06
+
 ### Added
 
 - **帧层抽出 `src/framing.rs`，补上能真正跑的 fuzz。** `FrameBody` 原本长在
@@ -149,6 +153,14 @@
   参数。下游调用点只有 `server.rs` 与 `main.rs`，已同步。
 
 ### Fixed
+
+- **`doctor` 在服务刚重启时报假「管道不存在」。** 实测 `sc start` 到管道可连接约
+  3.1 秒，而这 3 秒里 SCM 已把服务状态标成 RUNNING；原实现只探查 1 ms，`update`
+  之后立刻跑 `doctor` 会稳定看到一次红色 FAIL。假红比漏报更坏——它会训练人忽略红色。
+  现在只在「服务确实 Running」且错误为 `ERROR_FILE_NOT_FOUND` 时重试，最长 5 秒；
+  服务停着时 76 ms 内就报缺失，ACL 拒绝与实例全忙照旧如实报。
+  验证：`update` 后立刻 `doctor` → 全绿（耗时约 2.7 s）；`sc stop` 后 → 76 ms 内
+  `FAIL 管道`、exit 1。
 
 - **八条写着「需确认」的规则，`decision` 实际是 `allow`。** `confirm-sc` /
   `confirm-reg` / `confirm-netsh` / `confirm-schtasks` / `confirm-takeown` /

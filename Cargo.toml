@@ -1,6 +1,6 @@
 [package]
 name = "Conduit"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "Conduit —— 以 LocalSystem 运行的提权命令中继（命名管道 IPC + 共享令牌鉴权）"
 default-run = "Conduit"

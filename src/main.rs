@@ -2250,11 +2250,35 @@ fn doctor() -> Result<(), String> {
 
     // 管道：服务在跑不等于管道能连。ACL 挡住客户端、实例全忙，表现都是「叫不动」。
     let pipe_wide = common::to_wide(&common::pipe_name());
-    let pipe_ready = unsafe { winapi_raw::WaitNamedPipeW(pipe_wide.as_ptr(), 1) };
+    // 刚 `update` / `sc start` 完时，SCM 已把服务标成 RUNNING，但服务线程还没走到
+    // 第一条 `CreateNamedPipeW`，此时探查必然 FILE_NOT_FOUND。只对这一个错误重试
+    // （最多约 2s），它代表「还没建好」；ACL 拒绝、实例全忙不在此列，重试只会把
+    // 假红换成假慢。实测：`update` 后立刻 doctor 原本稳定 FAIL 一次，2s 后全绿。
+    // 刚 `update` / `sc start` 完时，SCM 已把服务标成 RUNNING，但服务线程要读策略、
+    // 校验 ACL、修剪 `pending\` 之后才建第一条管道 —— 实测 start → 可连接约 3.1s。
+    // 只在这个窗口里重试（最长 5s），且仅当服务确实 Running：服务根本没起时立即报缺失，
+    // 不该让人等 5 秒。ACL 拒绝、实例全忙不重试，那两种要如实报。
+    let svc_running = matches!(service::query_status(), Ok(ServiceState::Running));
+    let mut pipe_ready = unsafe { winapi_raw::WaitNamedPipeW(pipe_wide.as_ptr(), 1) };
+    let mut pipe_err = 0u32;
+    let mut tries = 0u32;
+    while pipe_ready == 0 && svc_running && tries < 25 {
+        pipe_err = unsafe { winapi_raw::GetLastError() };
+        if pipe_err != winapi_raw::ERROR_FILE_NOT_FOUND {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        pipe_ready = unsafe { winapi_raw::WaitNamedPipeW(pipe_wide.as_ptr(), 1) };
+        tries += 1;
+    }
     if pipe_ready != 0 {
         println!("  {} 管道      可连接", c(C_GREEN, "OK  ", on));
     } else {
-        let err = unsafe { winapi_raw::GetLastError() };
+        let err = if pipe_err != 0 {
+            pipe_err
+        } else {
+            unsafe { winapi_raw::GetLastError() }
+        };
         if err == winapi_raw::ERROR_FILE_NOT_FOUND {
             println!(
                 "  {} 管道      {} 不存在（服务未运行或未建管道）",
