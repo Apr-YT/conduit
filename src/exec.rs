@@ -1975,7 +1975,9 @@ mod tests {
         // 避免「内层没跑起来」被误读成「孙进程被杀掉了」。
         std::fs::write(
             &inner,
-            "@echo off\r\necho x > \"%~2\"\r\nping -n 6 127.0.0.1 >nul\r\necho x > \"%~1\"\r\n",
+            // ping 用来占时间：`-n 3` 在本机约 2 秒。这个时长决定了后面的判定窗口 ——
+            // 必须短于「等它写完」的睡眠，否则「孙进程还活着」会被误判成「已被清理」。
+            "@echo off\r\necho x > \"%~2\"\r\nping -n 3 127.0.0.1 >nul\r\necho x > \"%~1\"\r\n",
         )
         .expect("写 inner.bat");
         std::fs::write(
@@ -2030,9 +2032,11 @@ mod tests {
             started.exists()
         );
 
-        // 孙进程本来要跑约 5 秒才写 finished。正常路径下它已经被 Job 清掉，
-        // 等 7 秒也看不到 finished；如果 Job 没生效，5 秒后就能看到 → 用例红。
-        std::thread::sleep(Duration::from_secs(7));
+        // 孙进程本来要跑约 2 秒（ping -n 3）才写 finished。正常路径下它已经被 Job
+        // 清掉，等 3 秒也看不到 finished；如果 Job 没生效，2 秒后就能看到 → 用例红。
+        // 窗口必须 ≥ ping 时长且留 1 秒余量：短于它，「还活着但还没写」会被误判成
+        // 「已被清理」，用例就变成永远绿。这里 3s 对 2s，是有意的取舍。
+        std::thread::sleep(Duration::from_secs(3));
         assert!(
             !finished.exists(),
             "孙进程活下来了：父进程退出后脱离子进程链的后代没有被作业 Job 清掉"
