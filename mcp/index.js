@@ -38,6 +38,25 @@ function resolveConduit() {
 
 const CONDUIT = resolveConduit()
 
+/**
+ * 本次 MCP 进程（约等于一个 agent 会话）的会话标签。
+ *
+ * 服务端用它把待确认队列按会话分开：同账户下两个 agent 各自造的单子，
+ * `deny --all-mine` 不会互相清掉。它只是软隔离 —— 同账户可以伪造标签，
+ * 真正的越权防线是 SID 与管理员身份。
+ *
+ * 默认每个 MCP 进程生成一个：MCP 随会话起停，天然一一对应。
+ * 环境变量给了就用它，便于排障时把同一会话的几路进程串起来。
+ */
+function sessionTag() {
+  const sanitize = (s) => String(s || '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 64)
+  const configured = sanitize(process.env.CONDUIT_SESSION)
+  if (configured) return configured
+  return sanitize(`mcp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`)
+}
+
+const SESSION = sessionTag()
+
 /** 跑一次 Conduit，收集输出。 */
 function runCONDUIT(argv, timeoutMs = 120000) {
   return new Promise((resolve) => {
@@ -51,7 +70,10 @@ function runCONDUIT(argv, timeoutMs = 120000) {
       })
       return
     }
-    const child = spawn(CONDUIT, argv, { windowsHide: true })
+    const child = spawn(CONDUIT, argv, {
+      windowsHide: true,
+      env: { ...process.env, CONDUIT_SESSION: SESSION },
+    })
     let stdout = ''
     let stderr = ''
     let settled = false
