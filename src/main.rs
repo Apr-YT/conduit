@@ -982,7 +982,15 @@ fn do_deny(id: Option<&str>) -> Result<(), String> {
     let Some(id) = id else {
         return Err("用法: Conduit deny <请求ID>".into());
     };
-    require_admin()?;
+    // 拒绝是安全方向的操作：它只撤销待确认请求，不放行任何命令。
+    // 与 approve 不同，这里允许非提权进程自助清理自己造出来的 pending——
+    // 之前 agent 触发 confirm 后无法自清，只能把 pending 留给人工管理员，
+    // 形成死锁。pending 目录 ACL 只允许 ADMIN/SYSTEM 写，所以非提权时
+    // 复用 update 那条路：UAC 重拉自身，提权后完成拒绝。
+    // approve 仍然要求显式管理员，绝不加自动提权。
+    if !is_elevated() {
+        return relaunch_self_elevated(&["deny", id]);
+    }
     let by = current_user();
     let dir = common::data_dir();
     consent::deny(&dir, id, &by)?;
@@ -2585,6 +2593,35 @@ mod tests {
         assert!(!looks_like_command_line(
             r#""C:\Program Files\App\app.exe""#
         ));
+    }
+
+    /// 安全边界：deny 可以自助 UAC 提权（拒绝是安全方向），approve 必须
+    /// 保持显式管理员。任何人误把 approve 也加上自动提权，这条会红。
+    #[test]
+    fn only_deny_gets_self_elevation_not_approve() {
+        let src = include_str!("main.rs");
+        let approve = src
+            .split("fn do_approve(")
+            .nth(1)
+            .and_then(|s| s.split("\nfn ").next())
+            .unwrap_or("");
+        let deny = src
+            .split("fn do_deny(")
+            .nth(1)
+            .and_then(|s| s.split("\nfn ").next())
+            .unwrap_or("");
+        assert!(
+            approve.contains("require_admin()"),
+            "approve 必须显式要管理员"
+        );
+        assert!(
+            !approve.contains("relaunch_self_elevated"),
+            "approve 绝不能自动提权"
+        );
+        assert!(
+            deny.contains("relaunch_self_elevated"),
+            "deny 应能自助 UAC 提权"
+        );
     }
 
     #[test]

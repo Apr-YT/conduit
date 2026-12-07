@@ -7,6 +7,16 @@
 
 ### Added
 
+- **deny 支持自助 UAC 提权，解开 agent 自造 pending 的死锁。** `do_deny` 在非提权时
+  复用 `update` 既有的 `relaunch_self_elevated`，弹一次 UAC 后以管理员身份完成拒绝；
+  之前 agent 触发 confirm 后，pending 目录 ACL 只允许 ADMIN/SYSTEM 写（`KING\Administrator`
+  只有 RX），而 `approve`/`deny` 都要显式管理员，agent 清不掉自己造的请求，只能留给人工。
+  拒绝是安全方向的操作（只撤销请求、不放行命令），所以允许自助；**approve 保持显式管理员，
+  绝不加自动提权**，新增源码级测试 `only_deny_gets_self_elevation_not_approve` 守住这条边界。
+  实测：造一条 `reg query` confirm → 普通权限 `Conduit deny <id>` → pending 清空、审计落
+  `consent_denied`；同一 ID 跑 approve 仍报「需要管理员」。
+  **边界**：仍需人工点一次 UAC；完全无人值守要加新的结构化 op（只写 `.denied`），本次未做。
+
 - **精确例外：经中继开关 Defender 实时防护。** 新增 `is_defender_realtime_toggle`，
   只对 `powershell/pwsh -Command "Set-MpPreference -DisableRealtimeMonitoring $true|$false"`
   这一条精确命令跳过 `builtin:shell-host` 与 `builtin:destructive` 拦截，交回策略层判定。
