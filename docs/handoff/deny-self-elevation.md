@@ -55,20 +55,28 @@
 
 ## 验证状态
 
-- 新增/扩展测试：`defender_toggle_exception_is_narrow`（+3 反例）、
-  `create_dedupes_only_within_same_caller`、`only_approve_requires_admin_and_deny_never_self_elevates`。
-- 全量 251 passed / 3 failed；`git stash` 跑基线为 250 passed / **同样这 3 个** failed
-  （两个 `whoami` PATH 门禁 + 一个孙进程偶发），非本次引入。
+- 新增/扩展测试：`defender_toggle_exception_is_narrow`（+4 反例与正例）、
+  `create_dedupes_only_within_same_caller`、`same_principal_prefers_sid_and_honors_session`、
+  `session_tag_is_bounded_and_sanitized`、`e2e_deny_pending_respects_session_isolation`、
+  `policy_edit_requires_explicit_allow_rule`、`only_approve_requires_admin_and_deny_never_self_elevates`。
+- 全量 **258 passed / 0 failed**（2026-12-07 第二轮收口后）。
+- 变异验证（每条断言都确认过「能红」）：去掉 session 比较 → 两条会话用例红；
+  去掉 SID 优先 → `same_principal` 红；去掉分号剥离 → 例外用例红；
+  同时摘掉两层 Job 绑定 → 孙进程用例红在「孙进程活下来了」；
+  摘掉 `policy_edit` 护栏 → 新用例红。
 - clippy 零告警、`cargo fmt --check` 干净。
 
-## 剩余边界（如实记录，未修）
+## 剩余边界（2026-12-07 第二轮收口后）
 
-- **同账户多会话互相清队列**：授权粒度是 Windows 身份，不是进程/会话。A 能拒 B
-  （同一账户）的 pending。审计侧无法区分，`pending --json` 的 `mine` + `caller_pid`
-  只能人工推断。不要用 pid 做判据——每次 exec 都是新进程，会全量误报。
-- **归属比的是显示名不是 SID**：身份解析退化时 caller 会变成 `pid=N`，两侧都退化才可能
-  相等（条件性 fail-open）。修法是给 `PendingRequest` 加 `caller_sid`，本轮未做。
+已修：归属按 SID 判定、会话软隔离、`policy_edit` 默认确认、结尾单个分号、
+两条依赖宿主 PATH 的 e2e 用例、孙进程用例的启动竞态。
+
+仍有意保留的：
+
 - **服务停用时非提权无法清理**：需管理员终端直写；这是有意的（不弹 UAC）。
-- **`policy_edit` 在部署策略下走 default allow**：持令牌者可改 `bypass_builtin`/`mode`。
-  这是早于这三轮改动的既有洞，应单独立项，别与本轮混在一起。
-- **`-Command` 命令体尾随分号被拒**（`$true;`）：安全侧偏保守的取舍，如需支持再单独收窄。
+- **会话隔离是软的**：`CONDUIT_SESSION` 由客户端自报，同账户可伪造。它解决的是
+  「A 窗口误清 B 窗口的队列」，不解决「同账户恶意者」。真正的防线是 SID 与管理身份。
+- **不设 `CONDUIT_SESSION` 时仍同账户共享队列**：老客户端行为保留，要隔离的 agent
+  自己设标签（建议启动时生成随机短串，不要用窗口标题这类可撞的值）。
+- **同参数多发起方各留一条 pending**：去重按「同 SID + 同会话」隔离，磁盘会有重复，
+  但不会再出现「手上有单子却处理不了」。清理靠 TTL 24h 与 `deny --all-mine`。

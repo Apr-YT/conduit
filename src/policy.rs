@@ -878,6 +878,19 @@ impl Policy {
         }
 
         // ── 6. 未匹配：按模式取默认 ──
+        //
+        // 策略编辑是「改授权模型本身」的操作：写进去一个 `bypass_builtin = true`
+        // 就等于绕过后面所有判定。默认策略里没有 policy_edit 规则，autonomy 的
+        // `default_decision = allow` 会把它直接放行 —— 持令牌者因此可以自己给自己
+        // 扩权。与 legacy shell 同理：能改规则的操作不能被默认值顺带放开，
+        // 没命中显式 allow 规则就必须人工确认（显式授权仍然可用，走规则）。
+        if action.op_kind() == OpKind::PolicyEdit {
+            return Verdict::new(
+                Decision::Confirm,
+                "default:policy-edit-confirm",
+                "修改策略文件：未命中显式允许规则，需人工确认（此操作会改变授权模型本身）",
+            );
+        }
         match self.file.mode {
             Mode::Disabled => Verdict::new(
                 Decision::Deny,
@@ -1132,6 +1145,13 @@ pub(crate) fn is_defender_realtime_toggle(program: &str, args: &[String]) -> boo
     let Some(body) = owned.get(i + 1) else {
         return false;
     };
+    // PowerShell 允许语句结尾带一个分号（`$true;`），这是书写习惯而非第二条命令。
+    // 只剥离**结尾的一个**分号：`$true;;` 与 `a; b` 仍然拒绝，避免把「去掉尾巴」
+    // 做成「允许分号」——后者能直接拼出第二条命令。
+    let mut body = body.trim();
+    if let Some(rest) = body.strip_suffix(';') {
+        body = rest.trim_end();
+    }
     // 拼接符与引号一律拒绝：一条命令里不能夹带第二条，也不能靠引号改写解析。
     if body.chars().any(|c| {
         matches!(
@@ -2084,6 +2104,50 @@ mod tests {
         p.evaluate(&act, &[])
     }
 
+    /// 策略编辑不能靠 `default_decision = allow` 顺带放行。
+    ///
+    /// 这是「自己给自己扩权」的入口：写入 `bypass_builtin = true` 之后，
+    /// 内置拦截（除 self-protect）全部失效。所以未命中显式 allow 规则时
+    /// 必须人工确认；显式授权仍然可用，不把自动化场景一刀切堵死。
+    #[test]
+    fn policy_edit_requires_explicit_allow_rule() {
+        let p = policy();
+        let act = Action::Op {
+            op: OpKind::PolicyEdit,
+            target: Some("bypass_builtin=true"),
+        };
+        let v = p.evaluate(&act, &[]);
+        assert_eq!(
+            v.decision,
+            Decision::Confirm,
+            "autonomy 的默认 allow 不得直接放行策略编辑"
+        );
+        assert_eq!(v.rule_id, "default:policy-edit-confirm");
+
+        let mut f = PolicyFile::default_autonomy();
+        f.rules.push(Rule {
+            id: "allow-policy-edit".into(),
+            decision: Decision::Allow,
+            op: Some(OpKind::PolicyEdit),
+            program: None,
+            program_path: None,
+            arg_prefix: vec![],
+            arg_forbid: vec![],
+            target: None,
+            cwd_roots: vec![],
+            note: None,
+        });
+        let p2 = Policy {
+            file: f,
+            state: LoadState::Loaded,
+        };
+        assert_eq!(
+            p2.evaluate(&act, &[]).decision,
+            Decision::Allow,
+            "显式 allow 规则应当仍然生效"
+        );
+    }
+
     // ---------- arg_forbid：粘连写法 ----------
 
     #[test]
@@ -2499,6 +2563,29 @@ mod tests {
             ],
         );
         assert_eq!(v.decision, Decision::Deny);
+
+        // 9) 结尾单个分号是书写习惯（`$true;`），不是第二条命令 → 判据应容忍。
+        assert!(
+            is_defender_realtime_toggle(
+                "powershell",
+                &[
+                    "-Command".to_string(),
+                    "Set-MpPreference -DisableRealtimeMonitoring $true;".to_string(),
+                ]
+            ),
+            "结尾单个分号应被容忍"
+        );
+        // 10) 连续分号不算「结尾一个」：那是第二条空语句的入口，按夹带拒绝。
+        assert!(
+            !is_defender_realtime_toggle(
+                "powershell",
+                &[
+                    "-Command".to_string(),
+                    "Set-MpPreference -DisableRealtimeMonitoring $true;;".to_string(),
+                ]
+            ),
+            "连续分号不得放行"
+        );
     }
 
     #[test]

@@ -707,10 +707,16 @@ fn handle_client(mut file: File) {
                     .rule_id
                     .starts_with("gate:")
                     .then(|| verdict.reason.clone());
-                match consent::create(
+                match consent::create_for(
                     &data_dir,
-                    &caller,
-                    caller_pid,
+                    consent::Requester {
+                        name: &caller,
+                        // 归属判定以 SID 为准：显示名在域解析退化时会两边都变成 pid=N
+                        sid: caller_sid.as_deref(),
+                        pid: caller_pid,
+                        // 会话标签只做同账户多 agent 的软隔离，缺省不参与比较
+                        session: req.session.as_deref(),
+                    },
                     &action,
                     req.target.as_deref(),
                     ttl,
@@ -855,7 +861,14 @@ fn handle_client(mut file: File) {
                 exec::run_command(command, *cwd, timeout_ms)
             }
         }
-        policy::Action::Op { op, target } => run_structured_op(*op, *target, timeout_ms, &caller),
+        policy::Action::Op { op, target } => run_structured_op(
+            *op,
+            *target,
+            timeout_ms,
+            &caller,
+            caller_sid.as_deref(),
+            req.session.as_deref(),
+        ),
     };
     let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -1125,6 +1138,8 @@ fn run_structured_op(
     target: Option<&str>,
     timeout_ms: u64,
     caller: &str,
+    caller_sid: Option<&str>,
+    session: Option<&str>,
 ) -> exec::ExecResult {
     use policy::OpKind;
 
@@ -1224,7 +1239,7 @@ fn run_structured_op(
                 Ok(r) => r,
                 Err(e) => return op_err(format!("找不到待确认请求 {id}: {e}")),
             };
-            if !req.caller.eq_ignore_ascii_case(caller) {
+            if !consent::same_principal(&req, caller, caller_sid, session) {
                 // 不回显对方身份：rid 虽不可枚举，但同参数请求会去重复用同一条，
                 // 回显发起方等于给了一个「读别人名字」的口子。真实归属只进审计。
                 crate::common::log_event(serde_json::json!({
@@ -1232,7 +1247,11 @@ fn run_structured_op(
                     "type": "deny_pending_forbidden",
                     "request_id": id,
                     "owner": req.caller,
+                    "owner_sid": req.caller_sid,
+                    "owner_session": req.session,
                     "caller": caller,
+                    "caller_sid": caller_sid,
+                    "caller_session": session,
                 }));
                 return op_err(format!(
                     "拒绝越权：请求 {id} 不属于本调用方，只能拒绝自己发起的请求"
@@ -1927,6 +1946,21 @@ mod tests {
     /// 返回令牌。调用方**必须**持有 `E2E_LOCK`。
     ///
     /// 布局与生产一致（v1.2 分层）：`secrets/token.txt`、`state/enabled.flag`、`policy.toml`。
+    /// 用绝对路径调 `whoami`。
+    ///
+    /// 为什么不用裸名：这台机器的 PATH 首位是 PortableGit 的 `usr\bin`（Users 可写），
+    /// 裸名会命中「程序目录可写 → 降级为确认」门禁。那条门禁本身是对的 ——
+    /// 服务端以 SYSTEM 运行，PATH 与测试进程不同，解析结果本来就可能不一样；
+    /// 但把它写进 e2e 断言，测试就依赖了宿主 PATH 的顺序，换台机器就红。
+    fn whoami_abs() -> String {
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        std::path::Path::new(&sys)
+            .join("System32")
+            .join("whoami.exe")
+            .to_string_lossy()
+            .to_string()
+    }
+
     fn e2e_setup() -> String {
         let dir = e2e_data_dir();
         std::fs::create_dir_all(dir.join(config::SECRETS_DIR)).expect("创建 secrets 失败");
@@ -2205,7 +2239,7 @@ mod tests {
             "token": token,
             "v": 2,
             "op": "run_argv",
-            "argv": ["whoami"],
+            "argv": [whoami_abs()],
         })
         .to_string();
         let resp = e2e_roundtrip("argvok", &req);
@@ -2422,6 +2456,61 @@ mod tests {
         write_test_policy(&dir, true);
     }
 
+    /// 同账户、同一 SID、但不同会话标签的请求不该能被清掉。
+    ///
+    /// 授权粒度是 Windows 身份，服务端无法区分「同一个人的两个 agent 窗口」——
+    /// 这层隔离靠客户端自报的 `CONDUIT_SESSION`：伪造可行，所以它不是安全边界，
+    /// 只是防止 A 窗口的 `deny --all-mine` 误伤 B 窗口的队列。
+    #[test]
+    fn e2e_deny_pending_respects_session_isolation() {
+        let _g = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let token = e2e_setup();
+        write_test_policy(&e2e_data_dir(), false);
+        let dir = e2e_data_dir();
+
+        // A 会话造一条 pending
+        let req = serde_json::json!({
+            "token": token,
+            "command": "echo SESSION_ISOLATION_MARK",
+            "session": "sess-A",
+        })
+        .to_string();
+        let first = e2e_roundtrip("sess-1", &req);
+        assert_eq!(first.decision.as_deref(), Some("confirm"));
+        let rid = first.confirmation_id.clone().expect("应有请求 ID");
+
+        // B 会话（同 SID）来拒：必须越权
+        let deny_b = serde_json::json!({
+            "token": token,
+            "op": "deny_pending",
+            "target": rid,
+            "session": "sess-B",
+        })
+        .to_string();
+        let resp_b = e2e_roundtrip("sess-2", &deny_b);
+        assert!(!resp_b.ok, "跨会话拒绝必须失败");
+        assert!(
+            resp_b.error.as_deref().unwrap_or("").contains("越权"),
+            "应提示越权，实际 {:?}",
+            resp_b.error
+        );
+        assert!(consent::load(&dir, &rid).is_ok(), "跨会话拒绝不得删单");
+
+        // A 会话自己来拒：应成功
+        let deny_a = serde_json::json!({
+            "token": token,
+            "op": "deny_pending",
+            "target": rid,
+            "session": "sess-A",
+        })
+        .to_string();
+        let resp_a = e2e_roundtrip("sess-3", &deny_a);
+        assert!(resp_a.ok, "同会话拒绝应成功，error={:?}", resp_a.error);
+        consent::cleanup(&dir, &rid);
+
+        write_test_policy(&dir, true);
+    }
+
     /// 未知字段的请求必须被拒绝（不能靠多带字段表达状态）。
     #[test]
     fn e2e_unknown_field_is_rejected() {
@@ -2503,7 +2592,7 @@ mod tests {
             "token": token,
             "v": 2,
             "op": "run_argv",
-            "argv": ["whoami"],
+            "argv": [whoami_abs()],
         })
         .to_string();
         let resp = e2e_roundtrip("userinject", &req);

@@ -7,6 +7,32 @@
 
 ### Fixed
 
+- **归属判定只看显示名，域解析退化时会 fail-open。** `deny_pending` 用
+  `req.caller.eq_ignore_ascii_case(caller)` 判归属，而 `caller` 是
+  `LookupAccountSidW` 的可读结果 —— 域不可达时两侧都可能退化成 `pid=N`，
+  「别人的单子算成自己的」于是条件性成立。修法：`PendingRequest` 增
+  `caller_sid`（由管道对端令牌解析，纯本地、无域控往返），归属判定 SID 优先、
+  缺失时才退回比名字；旧请求文件没有该字段，读回 `None` 走兼容分支。
+- **同账户多窗口互相清队列。** 授权粒度是 Windows 身份，服务端分不出同一个人的
+  两个 agent 窗口，`deny --all-mine` 会把两边混在一起。新增 `CONDUIT_SESSION`
+  环境变量（协议字段 `session`，客户端自报，字符集与长度都受限），服务端记录并
+  参与归属过滤；两侧都有标签时才比较。它是**软隔离，不是安全边界** ——
+  同账户可伪造，真正的越权防线仍是 SID。
+- **`policy_edit` 被 `default_decision = allow` 顺带放行。** 默认策略里没有
+  `policy_edit` 规则，autonomy 模式下直接 allow，持令牌者写一个
+  `bypass_builtin = true` 就绕过全部内置拦截（self-protect 除外）。现在未命中
+  显式 allow 规则时统一降级为人工确认（`default:policy-edit-confirm`）；
+  显式授权仍然可用，不把自动化场景一刀切堵死。
+- **Defender 例外不认结尾分号。** `Set-MpPreference -DisableRealtimeMonitoring $true;`
+  这种书写习惯被当成夹带拒绝。改为剥离**结尾单个**分号后再判定；`$true;;` 与
+  `a; b` 仍然拒绝 —— 放行的是书写习惯，不是分号本身。
+- **两条 e2e 用例依赖宿主 PATH。** `e2e_argv_allowed_by_policy_runs_without_confirmation`
+  与 `e2e_user_config_cannot_inject_rules` 用裸名 `whoami`，命中 PATH 里
+  PortableGit `usr\bin`（Users 可写）的解析门禁而红。门禁本身是对的（服务端以
+  SYSTEM 的 PATH 解析），改用 System32 绝对路径，断言不再受机器环境影响。
+- **孙进程用例并发时红在「前提不成立」。** 父进程退出后 `run_child` 立刻关 Job，
+  孙进程来不及写 `inner-started` 就被清掉，用例把它误判成「没启动」。改为父进程
+  等到标记落地再退出，消除了这个竞态；Job 失效时仍会红在「孙进程活下来了」。
 - **安全：Defender 精确例外可被 `-Command` 尾随参数绕过（任意 SYSTEM 命令执行）。**
   `is_defender_realtime_toggle` 原来只看 `-Command` 的下一个参数，而 PowerShell 会把
   `-Command` 之后的**所有**参数用空格拼接后当脚本执行（实测

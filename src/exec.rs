@@ -1985,7 +1985,22 @@ mod tests {
             // "The filename, directory name, or volume label syntax is incorrect"
             // （空标题 + /b + 引号串的组合被 start 误解析），去掉引号才正常。
             // 临时目录路径本身不含空格，够用。
-            "@echo off\r\necho x > \"%~1\"\r\nstart \"\" /b %~3 %~2 %~4\r\n",
+            //
+            // 退出前必须等 `inner-started` 落地：`run_child` 一返回就关 Job，
+            // 孙进程会被立刻清掉。父进程先退会让「孙进程是否启动过」变成一个
+            // 竞态 —— 并发跑测试时 batch 启动慢半拍，标记还没写就被杀，
+            // 用例就红在「前提不成立」上（2026-12-07 全量跑复现）。
+            "@echo off\r\n\
+             echo x > \"%~1\"\r\n\
+             start \"\" /b %~3 %~2 %~4\r\n\
+             set n=0\r\n\
+             :wait\r\n\
+             if exist \"%~4\" goto done\r\n\
+             set /a n+=1\r\n\
+             if %n% geq 3 goto done\r\n\
+             ping -n 2 127.0.0.1 >nul\r\n\
+             goto wait\r\n\
+             :done\r\n",
         )
         .expect("写 outer.bat");
 
@@ -2001,8 +2016,11 @@ mod tests {
         let r = run_child(builder, 10_000);
         assert!(!r.timed_out, "父进程应当立刻退出，不该走到超时分支");
 
-        // 先确认孙进程真的启动过，否则「finished 不存在」可能只是因为压根没跑
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // 先确认孙进程真的启动过，否则「finished 不存在」可能只是因为压根没跑。
+        // 窗口给到 15s：全量测试并发跑时 batch 启动会被拖慢，5s 会偶发误判
+        // 「前提不成立」（2026-12-07 复现，单独跑必过）。这只是前提探测，
+        // 拉长不影响结论 —— 真没启动的话等多久都不会出现。
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !inner_started.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }

@@ -19,6 +19,8 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_ARG_LEN: usize = 4096;
 /// argv 数组最大项数
 pub const MAX_ARGV_ITEMS: usize = 256;
+/// 会话标签最大长度（够放下 `hostname-pid-时间戳`，又不至于当载荷用）
+pub const MAX_SESSION_LEN: usize = 64;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +56,13 @@ pub struct Request {
     /// WSL、用户级配置、依赖用户 profile 的程序需要这个。
     #[serde(default)]
     pub as_user: bool,
+    /// 客户端自报的会话标签（`CONDUIT_SESSION` 环境变量），用于同账户多 agent
+    /// 之间的待确认队列软隔离：A 窗口的 `deny --all-mine` 不该清到 B 窗口的单。
+    ///
+    /// **不是安全边界**：同账户进程可任意伪造。服务端只用它做归属过滤，
+    /// 不参与鉴权，也不进审计的唯一标识（审计仍以 SID 为准）。
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -129,6 +138,20 @@ pub fn validate_request(req: &Request) -> Result<(), String> {
     // 必须表达出一种操作
     if req.op.is_none() && req.argv.is_none() && req.command.is_none() {
         return Err("请求缺少操作：需要 op、argv 或 command".to_string());
+    }
+
+    // 会话标签：只做归属软隔离，取值刻意收窄到「能进环境变量、能进日志」的安全字符集。
+    // 放任意字符串进来，它就成了一条能塞进 audit JSON 的注入面（换行、控制字符）。
+    if let Some(s) = &req.session {
+        if s.len() > MAX_SESSION_LEN {
+            return Err(format!("session 长度超过上限 {MAX_SESSION_LEN}"));
+        }
+        if !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err("session 只允许字母、数字与 . _ -".into());
+        }
     }
 
     // 验证 argv（结构化路径）
@@ -613,6 +636,7 @@ mod tests {
             timeout_ms: None,
             background: false,
             as_user: false,
+            session: None,
         }
     }
 
@@ -629,6 +653,7 @@ mod tests {
             timeout_ms: None,
             background: false,
             as_user: false,
+            session: None,
         }
     }
 
@@ -843,6 +868,23 @@ mod tests {
         let mut r2 = req_argv(&valid_token(), &["git"]);
         r2.argv = Some(vec!["git".into(), "a\0b".into()]);
         assert!(validate_request(&r2).unwrap_err().contains("NUL"));
+    }
+
+    #[test]
+    fn session_tag_is_bounded_and_sanitized() {
+        // 会话标签会进 audit JSON 与日志：放换行进来就是一行伪造的审计记录。
+        let mut r = req(&valid_token(), "whoami");
+        r.session = Some("agent-7_main.v2".into());
+        assert!(validate_request(&r).is_ok(), "合法标签应通过");
+
+        r.session = Some("bad tag".into());
+        assert!(validate_request(&r).unwrap_err().contains("只允许"));
+
+        r.session = Some("line\nbreak".into());
+        assert!(validate_request(&r).unwrap_err().contains("只允许"));
+
+        r.session = Some("a".repeat(MAX_SESSION_LEN + 1));
+        assert!(validate_request(&r).unwrap_err().contains("长度超过上限"));
     }
 
     #[test]

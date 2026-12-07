@@ -342,6 +342,7 @@ fn client_call(spec: CallSpec, json_mode: bool) -> i32 {
         }
     };
 
+    let session = my_session_tag();
     let req = protocol::Request {
         token,
         v: Some(protocol::PROTOCOL_VERSION),
@@ -353,6 +354,7 @@ fn client_call(spec: CallSpec, json_mode: bool) -> i32 {
         timeout_ms: Some(spec.timeout_ms),
         background: spec.background,
         as_user: spec.as_user,
+        session,
     };
     let bytes = match serde_json::to_vec(&req) {
         Ok(b) => b,
@@ -954,6 +956,7 @@ fn show_pending(argv: &[String]) -> Result<(), String> {
         ));
     }
     let me = current_user();
+    let my_session = my_session_tag();
     let dir = common::data_dir();
     let list = consent::list(&dir);
 
@@ -973,7 +976,7 @@ fn show_pending(argv: &[String]) -> Result<(), String> {
         let arr: Vec<serde_json::Value> = list
             .iter()
             .map(|r| {
-                let mine = r.caller.eq_ignore_ascii_case(&me);
+                let mine = is_my_request(r, &me, my_session.as_deref());
                 serde_json::json!({
                     "id": r.id,
                     "op": r.op,
@@ -982,6 +985,8 @@ fn show_pending(argv: &[String]) -> Result<(), String> {
                     "risk": r.risk,
                     "caller": r.caller,
                     "caller_pid": r.caller_pid,
+                    "caller_sid": r.caller_sid,
+                    "session": r.session,
                     "created_at": r.created_at,
                     "expires_at_unix": r.expires_at_unix,
                     "expires_in_secs": r.expires_at_unix.saturating_sub(now),
@@ -1008,7 +1013,7 @@ fn show_pending(argv: &[String]) -> Result<(), String> {
         c(C_BOLD, &format!("待确认请求 {} 条:", list.len()), on)
     );
     for r in list {
-        let mine = r.caller.eq_ignore_ascii_case(&me);
+        let mine = is_my_request(&r, &me, my_session.as_deref());
         println!();
         println!("  {} {}", c(C_CYAN, "请求 ID:", on), c(C_BOLD, &r.id, on));
         println!("    时间  : {}", r.created_at);
@@ -1058,6 +1063,29 @@ fn do_approve(id: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// 本进程的会话标签（`CONDUIT_SESSION`）。口径与服务端一致：trim 后非空才算。
+fn my_session_tag() -> Option<String> {
+    std::env::var("CONDUIT_SESSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 这条待确认请求是不是本进程能处理的那一条。
+///
+/// 账户名相同还不够：同账户下多个 agent 窗口共用同一个 Windows 身份，
+/// 靠 `session` 标签区分。任一侧没有标签就退回老口径（只看名字）——
+/// 否则老客户端会看不到自己的单，比误伤更糟。
+fn is_my_request(r: &consent::PendingRequest, me: &str, session: Option<&str>) -> bool {
+    if !r.caller.eq_ignore_ascii_case(me) {
+        return false;
+    }
+    match (r.session.as_deref(), session) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => true,
+    }
+}
+
 /// `Conduit deny [--all-mine] <请求ID> [<请求ID>...]`
 ///
 /// 拒绝是安全方向的操作：只撤销待确认请求，不放行任何命令，所以不需要管理员。
@@ -1074,8 +1102,9 @@ fn do_deny(argv: &[String]) -> Result<(), String> {
     if all_mine {
         let dir = common::data_dir();
         let me = current_user();
+        let my_session = my_session_tag();
         for r in consent::list(&dir) {
-            if r.caller.eq_ignore_ascii_case(&me) && !ids.contains(&r.id) {
+            if is_my_request(&r, &me, my_session.as_deref()) && !ids.contains(&r.id) {
                 ids.push(r.id);
             }
         }

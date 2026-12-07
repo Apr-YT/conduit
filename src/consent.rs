@@ -66,6 +66,16 @@ pub struct PendingRequest {
     /// 发起方身份（服务端从管道对端解析，不来自客户端声明）
     pub caller: String,
     pub caller_pid: u32,
+    /// 发起方 SID（`S-1-5-21-...`）。归属判定优先用它：`caller` 是可读账户名，
+    /// 域解析退化时会变成 `pid=N`，两侧同时退化就有可能相等 —— 那是 fail-open。
+    /// 旧版本写下的请求没有这个字段，读回为 `None`，判定退回比 `caller`。
+    #[serde(default)]
+    pub caller_sid: Option<String>,
+    /// 发起方自报的会话标签（`CONDUIT_SESSION`），只用于同账户多 agent 的软隔离。
+    /// **不是安全边界**：同账户的进程可以随便伪造它，而同账户本来就有拒单权。
+    /// 它的作用是「别让 A 窗口误清 B 窗口的队列」。缺省表示老客户端，不参与比较。
+    #[serde(default)]
+    pub session: Option<String>,
     /// 操作类型（policy::OpKind::as_str）
     pub op: String,
     /// 操作目标（若有）
@@ -113,14 +123,79 @@ pub fn request_hash_for(action: &Action<'_>) -> String {
     h.finalize().iter().map(|b| format!("{b:02X}")).collect()
 }
 
+/// 发起方身份（全部由服务端从管道对端解析，`session` 除外 —— 它由客户端自报，只做软隔离）。
+#[derive(Debug, Clone, Copy)]
+pub struct Requester<'a> {
+    pub name: &'a str,
+    pub sid: Option<&'a str>,
+    pub pid: u32,
+    pub session: Option<&'a str>,
+}
+
+/// 这条待确认请求是否属于「现在这个调用方」。
+///
+/// 判定顺序：
+/// 1. **身份**：两侧都有 SID 就比 SID（唯一、与显示名无关）；否则退回比账户名。
+///    SID 优先是为了堵住「域解析退化后两边都变成 `pid=N` 而误判同一个人」。
+/// 2. **会话**：两侧都有标签才比，缺一侧就不区分（老客户端 + 新客户端混跑时不误伤）。
+///
+/// 第 2 步不承担安全职责 —— 标签可伪造。它只回答「要不要把这个人的单子算成你的」，
+/// 真正防止越权的是第 1 步。
+pub fn same_principal(
+    req: &PendingRequest,
+    name: &str,
+    sid: Option<&str>,
+    session: Option<&str>,
+) -> bool {
+    let identity_ok = match (req.caller_sid.as_deref(), sid) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => req.caller.eq_ignore_ascii_case(name),
+    };
+    if !identity_ok {
+        return false;
+    }
+    match (req.session.as_deref(), session) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => true,
+    }
+}
+
 /// 创建（或复用）确认请求并落盘。
 ///
 /// 去重：同一参数哈希的待确认请求只保留一条，重复请求返回同一个 rid ——
 /// 避免 AI 反复重试把 `pending\` 刷满。
+///
+/// 生产路径走 [`create_for`]（带 SID 与会话标签）；这个简化入口保留给
+/// 只关心参数语义的调用方与测试。
+#[allow(dead_code)]
 pub fn create(
     dir: &Path,
     caller: &str,
     caller_pid: u32,
+    action: &Action<'_>,
+    target: Option<&str>,
+    ttl_secs: u64,
+    gate_reason: Option<&str>,
+) -> Result<PendingRequest, String> {
+    create_for(
+        dir,
+        Requester {
+            name: caller,
+            sid: None,
+            pid: caller_pid,
+            session: None,
+        },
+        action,
+        target,
+        ttl_secs,
+        gate_reason,
+    )
+}
+
+/// 带完整身份信息的 [`create`]（生产路径走这个；`create` 保留给只关心参数的调用方）。
+pub fn create_for(
+    dir: &Path,
+    who: Requester<'_>,
     action: &Action<'_>,
     target: Option<&str>,
     ttl_secs: u64,
@@ -140,7 +215,7 @@ pub fn create(
     for existing in list(dir) {
         if existing.request_hash == hash
             && existing.expires_at_unix >= now_unix()
-            && existing.caller.eq_ignore_ascii_case(caller)
+            && same_principal(&existing, who.name, who.sid, who.session)
         {
             return Ok(existing);
         }
@@ -151,8 +226,10 @@ pub fn create(
         id: id.clone(),
         created_at: crate::common::now_str(),
         expires_at_unix: now_unix() + ttl_secs,
-        caller: caller.to_string(),
-        caller_pid,
+        caller: who.name.to_string(),
+        caller_pid: who.pid,
+        caller_sid: who.sid.map(|s| s.to_string()),
+        session: who.session.map(|s| s.to_string()),
         op: action.op_kind().as_str().to_string(),
         target: target.map(|s| s.to_string()),
         // 落盘即脱敏：pending\*.req.json 会被 `Conduit pending` / `approve` 原样打印，
@@ -575,6 +652,64 @@ mod tests {
         // 同一发起方重复提交仍然复用（保留去重的原意：别把 pending 刷满）。
         let again = create(&d, "TEST\\alice", 101, &a, Some("Spooler"), 300, None).unwrap();
         assert_eq!(again.id, first.id, "同一发起方应复用同一条");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn same_principal_prefers_sid_and_honors_session() {
+        // 归属判定不能只看显示名：域解析退化时两侧都可能变成 `pid=N`，
+        // 名字相等就成了 fail-open。SID 全局唯一，能兜住这种情况。
+        let d = tmp("principal");
+        let a = act("Spooler");
+        let req = create_for(
+            &d,
+            Requester {
+                name: "TEST\\alice",
+                sid: Some("S-1-5-21-1"),
+                pid: 10,
+                session: Some("sess-A"),
+            },
+            &a,
+            Some("Spooler"),
+            300,
+            None,
+        )
+        .unwrap();
+
+        // 同 SID + 同会话：显示名不同也认（域解析结果不该影响归属）
+        assert!(same_principal(
+            &req,
+            "OTHER\\display",
+            Some("S-1-5-21-1"),
+            Some("sess-A")
+        ));
+        // 同 SID + 不同会话：软隔离，不算同一个人
+        assert!(!same_principal(
+            &req,
+            "TEST\\alice",
+            Some("S-1-5-21-1"),
+            Some("sess-B")
+        ));
+        // 不同 SID：即便显示名相同也不认（SID 优先于名字）
+        assert!(!same_principal(
+            &req,
+            "TEST\\alice",
+            Some("S-1-5-21-2"),
+            Some("sess-A")
+        ));
+        // 任一侧没有会话标签（老客户端）：退回不区分会话的老行为
+        assert!(same_principal(
+            &req,
+            "TEST\\alice",
+            Some("S-1-5-21-1"),
+            None
+        ));
+
+        // 两侧都没有 SID：退回比名字（旧请求文件的兼容路径）
+        let legacy = create(&d, "TEST\\legacy", 11, &act("WinDefend"), None, 300, None).unwrap();
+        assert!(same_principal(&legacy, "test\\LEGACY", None, None));
+        assert!(!same_principal(&legacy, "TEST\\someoneelse", None, None));
 
         let _ = std::fs::remove_dir_all(&d);
     }
