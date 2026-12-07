@@ -982,12 +982,35 @@ fn do_deny(id: Option<&str>) -> Result<(), String> {
     let Some(id) = id else {
         return Err("用法: Conduit deny <请求ID>".into());
     };
-    // 拒绝是安全方向的操作：它只撤销待确认请求，不放行任何命令。
-    // 与 approve 不同，这里允许非提权进程自助清理自己造出来的 pending——
-    // 之前 agent 触发 confirm 后无法自清，只能把 pending 留给人工管理员，
-    // 形成死锁。pending 目录 ACL 只允许 ADMIN/SYSTEM 写，所以非提权时
-    // 复用 update 那条路：UAC 重拉自身，提权后完成拒绝。
-    // approve 仍然要求显式管理员，绝不加自动提权。
+    // 拒绝是安全方向的操作：只撤销待确认请求，不放行任何命令。
+    // 优先走结构化 op `deny_pending`：服务端以 SYSTEM 写 `.denied`，免 UAC，
+    // 且按管道对端身份校验「只能拒自己发起的请求」。
+    //
+    // 只在「管道确实不可用」（无令牌 / 连不上）时回退 UAC；服务端明确拒绝
+    // （如越权）就直接报错，不弹 UAC——否则越权请求会变成一次无意义的提权。
+    let pipe_available = common::read_token().is_some() && protocol::connect_client().is_ok();
+    if pipe_available {
+        let code = client_call(
+            CallSpec {
+                op: Some("deny_pending".into()),
+                argv: None,
+                command: None,
+                target: Some(id.to_string()),
+                cwd: None,
+                timeout_ms: default_timeout_ms(),
+                background: false,
+                as_user: false,
+            },
+            false,
+        );
+        return if code == 0 {
+            Ok(())
+        } else {
+            Err("拒绝请求失败（服务端拒绝，见上方输出）".into())
+        };
+    }
+    // 回退：非提权则 UAC 自助提权；已提权则直接写。
+    // 这条路保留了原先「deny 可由管理员显式执行」的语义。
     if !is_elevated() {
         return relaunch_self_elevated(&["deny", id]);
     }

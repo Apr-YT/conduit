@@ -7,6 +7,17 @@
 
 ### Added
 
+- **结构化 op `deny_pending`：agent 免 UAC 清自己的待确认请求。** 服务端以 SYSTEM 身份
+  只写 `.denied`（`consent::deny`），并按管道对端身份校验「只能拒本调用方自己发起的请求」，
+  越权直接报错。策略层对这条 op 恒定 `allow`（`policy:deny-pending`），不受 mode /
+  `default_decision` 约束——它只收缩授权面、不放行任何命令，若被 strict/disabled 挡住
+  就又回到「agent 清不掉自己造的 pending」的死锁。客户端 `Conduit deny <id>` 优先走管道
+  op，实测 0.04s、无 UAC；仅在无令牌/连不上时回退 UAC 自助提权。
+  `approve` 保持显式管理员，绝不自动提权。
+  新增测试：`deny_pending_is_allowed_in_every_mode`（四种 mode 全 allow）、
+  `e2e_deny_pending_rejects_foreign_requests`（越权拒绝且不删他人请求）、
+  `e2e_deny_pending_clears_own_request`（正向清队列）。
+
 - **deny 支持自助 UAC 提权，解开 agent 自造 pending 的死锁。** `do_deny` 在非提权时
   复用 `update` 既有的 `relaunch_self_elevated`，弹一次 UAC 后以管理员身份完成拒绝；
   之前 agent 触发 confirm 后，pending 目录 ACL 只允许 ADMIN/SYSTEM 写（`KING\Administrator`

@@ -839,7 +839,7 @@ fn handle_client(mut file: File) {
                 exec::run_command(command, *cwd, timeout_ms)
             }
         }
-        policy::Action::Op { op, target } => run_structured_op(*op, *target, timeout_ms),
+        policy::Action::Op { op, target } => run_structured_op(*op, *target, timeout_ms, &caller),
     };
     let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -1016,6 +1016,7 @@ fn op_from_str(s: &str) -> policy::OpKind {
         "update_self" => policy::OpKind::UpdateSelf,
         "policy_edit" => policy::OpKind::PolicyEdit,
         "run_argv" => policy::OpKind::RunArgv,
+        "deny_pending" => policy::OpKind::DenyPending,
         _ => policy::OpKind::RunShell,
     }
 }
@@ -1090,6 +1091,7 @@ fn run_structured_op(
     op: policy::OpKind,
     target: Option<&str>,
     timeout_ms: u64,
+    caller: &str,
 ) -> exec::ExecResult {
     use policy::OpKind;
 
@@ -1176,6 +1178,30 @@ fn run_structured_op(
             "update_self 不能经管道执行；请在本地运行 Conduit update <已签名exe>（需签名与信任根）"
                 .into(),
         ),
+
+        // 拒绝本调用方自己的待确认请求：只写 `.denied`，不放行任何命令。
+        // 归属校验是本分支的核心：只能拒 `caller` 自己发起的请求，
+        // 否则一个 agent 能清掉别人的 pending，把人工确认这道边界挖掉。
+        OpKind::DenyPending => {
+            let Some(id) = target else {
+                return op_err("deny_pending 需要 target（请求 ID）".into());
+            };
+            let dir = crate::common::data_dir();
+            let req = match consent::load(&dir, id) {
+                Ok(r) => r,
+                Err(e) => return op_err(format!("找不到待确认请求 {id}: {e}")),
+            };
+            if !req.caller.eq_ignore_ascii_case(caller) {
+                return op_err(format!(
+                    "拒绝越权：请求 {id} 的发起方是 {}，调用方是 {caller}，只能拒绝自己的请求",
+                    req.caller
+                ));
+            }
+            match consent::deny(&dir, id, caller) {
+                Ok(()) => op_ok(format!("已拒绝请求 {id}（拒绝者: {caller}）")),
+                Err(e) => op_err(format!("拒绝请求失败: {e}")),
+            }
+        }
 
         OpKind::RunArgv | OpKind::RunShell => {
             // 由 build_action 映射到 Argv/Shell 分支，不会走到这里
@@ -2273,6 +2299,84 @@ mod tests {
             Some("confirm"),
             "批准 A 不能放行 B（参数必须完全一致）"
         );
+
+        write_test_policy(&dir, true);
+    }
+
+    /// deny_pending 只能拒绝「本调用方自己发起」的请求。
+    /// 越权（caller 不匹配）必须报错，不能因为 op 被放行就成为清别人队列的后门。
+    #[test]
+    fn e2e_deny_pending_rejects_foreign_requests() {
+        let _g = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let token = e2e_setup();
+        let dir = e2e_data_dir();
+
+        // 造一条「别人发起」的 pending：caller 用不可能等于真实测试进程的名字
+        let act = policy::Action::Shell {
+            command: "echo FOREIGN_REQUEST",
+            cwd: None,
+        };
+        let foreign = consent::create(
+            &dir,
+            "OTHERDOMAIN\\someoneelse",
+            999_999,
+            &act,
+            None,
+            300,
+            None,
+        )
+        .expect("建 pending 失败");
+
+        let req = serde_json::json!({
+            "token": token,
+            "op": "deny_pending",
+            "target": foreign.id,
+        })
+        .to_string();
+        let resp = e2e_roundtrip("deny-foreign", &req);
+
+        assert!(!resp.ok, "越权拒绝必须失败");
+        assert!(
+            resp.error.as_deref().unwrap_or("").contains("越权"),
+            "应提示越权，实际 {:?}",
+            resp.error
+        );
+        // 请求仍应留在队列里，没有被清掉
+        assert!(
+            consent::load(&dir, &foreign.id).is_ok(),
+            "越权拒绝不得删除他人的 pending"
+        );
+        consent::cleanup(&dir, &foreign.id);
+    }
+
+    /// deny_pending 对自己发起的请求应当成功清掉（解死锁的正向路径）。
+    #[test]
+    fn e2e_deny_pending_clears_own_request() {
+        let _g = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let token = e2e_setup();
+        write_test_policy(&e2e_data_dir(), false);
+        let dir = e2e_data_dir();
+
+        // 先经真实流程触发一条 confirm（服务端会用真实 caller 写 pending）
+        let req =
+            serde_json::json!({ "token": token, "command": "echo DENY_OWN_MARK" }).to_string();
+        let first = e2e_roundtrip("deny-own-1", &req);
+        assert_eq!(first.decision.as_deref(), Some("confirm"));
+        let rid = first.confirmation_id.clone().expect("应有请求 ID");
+
+        // 用同一个 caller 发 deny_pending（同进程，身份一致）
+        let deny = serde_json::json!({
+            "token": token,
+            "op": "deny_pending",
+            "target": rid,
+        })
+        .to_string();
+        let resp = e2e_roundtrip("deny-own-2", &deny);
+        assert!(resp.ok, "拒绝自己的请求应成功，error={:?}", resp.error);
+
+        // 已 denied 的请求不会再出现在 pending 列表里
+        let still_pending = consent::list(&dir).iter().any(|r| r.id == rid);
+        assert!(!still_pending, "denied 后不应再列为待确认");
 
         write_test_policy(&dir, true);
     }

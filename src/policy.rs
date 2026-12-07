@@ -134,6 +134,11 @@ pub enum OpKind {
     RunArgv,
     /// 传统 shell 字符串执行（经 `cmd /C`）
     RunShell,
+    /// 拒绝一条由**本调用方**发起的待确认请求（只写 `.denied`，不放行任何命令）。
+    /// 拒绝是安全方向：它只撤销请求，不扩大授权面。服务端按 caller 校验归属，
+    /// 不能拒别人的请求。这条 op 存在的唯一理由是解开「agent 造了 pending 却清不掉」
+    /// 的死锁——原先 approve/deny 都要管理员，而 agent 没有提权途径。
+    DenyPending,
 }
 
 impl OpKind {
@@ -148,6 +153,7 @@ impl OpKind {
             OpKind::PolicyEdit => "policy_edit",
             OpKind::RunArgv => "run_argv",
             OpKind::RunShell => "run_shell",
+            OpKind::DenyPending => "deny_pending",
         }
     }
 
@@ -748,6 +754,24 @@ impl Policy {
             if !(self.file.bypass_builtin && id != "builtin:self-protect") {
                 return Verdict::new(Decision::Deny, id, why);
             }
+        }
+
+        // ── 治理安全操作：拒绝本调用方自己的待确认请求 ──
+        //
+        // 这条 op 只写 `.denied`、不放行任何命令，是纯「收缩授权面」的方向。
+        // 它不受 mode / default_decision 约束：否则 strict 或 disabled 模式下
+        // agent 又清不掉自己造的 pending，回到原先的死锁。归属校验（只能拒
+        // 自己发起的）由服务端按管道对端身份做，与本函数无关。
+        if let Action::Op {
+            op: OpKind::DenyPending,
+            ..
+        } = action
+        {
+            return Verdict::new(
+                Decision::Allow,
+                "policy:deny-pending",
+                "拒绝待确认请求：只撤销本调用方自己的请求，不放行任何命令",
+            );
         }
 
         // ── 降级模式：只放行只读查询 ──
@@ -2491,6 +2515,32 @@ mod tests {
         let v = p.evaluate(&act, &[]);
         assert_eq!(v.decision, Decision::Deny);
         assert_eq!(v.rule_id, "builtin:update-gated");
+    }
+
+    /// deny_pending 是收缩授权面的操作（只撤销请求、不放行命令），
+    /// 必须不受 mode / default_decision 约束 —— 否则 strict 模式下
+    /// agent 又清不掉自己造的 pending，回到死锁。
+    #[test]
+    fn deny_pending_is_allowed_in_every_mode() {
+        let act = Action::Op {
+            op: OpKind::DenyPending,
+            target: Some("abc123"),
+        };
+        for mode in [Mode::Strict, Mode::Balanced, Mode::Autonomy, Mode::Disabled] {
+            let mut f = PolicyFile::default_autonomy();
+            f.mode = mode;
+            let p = Policy {
+                file: f,
+                state: LoadState::Loaded,
+            };
+            let v = p.evaluate(&act, &[]);
+            assert_eq!(
+                v.decision,
+                Decision::Allow,
+                "mode={mode:?} 下 deny_pending 应放行，实际 rule={}",
+                v.rule_id
+            );
+        }
     }
 
     // ---------- shell 动作 ----------

@@ -175,6 +175,7 @@ pub fn validate_request(req: &Request) -> Result<(), String> {
             "policy_edit",
             "run_argv",
             "run_shell",
+            "deny_pending",
         ];
         if !known.contains(&op.as_str()) {
             return Err(format!("未知操作类型: {op}"));

@@ -1,41 +1,49 @@
-# 交接：deny 自助 UAC 提权
+# 交接：deny_pending 结构化 op（免 UAC 清 pending）
 
 ## 做到哪
 
-`do_deny`（`src/main.rs`）改为非提权时调用 `relaunch_self_elevated(["deny", id])`，
-复用 `update` 既有的 UAC 自拉起路径。新二进制已编译（`14B3D256…`）并经 `Conduit update`
-提权部署到 `C:\ProgramData\Conduit\Conduit.exe`。CHANGELOG 已记。
+新增结构化 op `deny_pending`，agent 经 conduit 以 SYSTEM 身份拒绝**自己的**待确认请求，
+无需 UAC。三层都改了：
 
-## 为什么这么改
+- `policy.rs`：`OpKind::DenyPending` + `as_str`；`evaluate()` 里在降级/disabled 判定之前
+  恒定返回 `Allow`（`policy:deny-pending`），不受 mode / default_decision 影响。
+- `protocol.rs`：验证白名单加 `deny_pending`。
+- `server.rs`：`op_from_str` 映射；`run_structured_op` 新增 `caller` 参数；执行分支先
+  `consent::load` 比对 `req.caller` 与当前 caller，不等则报「越权」，等则 `consent::deny`。
+- `main.rs`：`do_deny` 优先走管道 op（先探测 token+连接），成功即返回；仅管道不可用时
+  回退 UAC 自助提权。
 
-agent 触发 confirm 后留下 pending，但：
-- pending 目录 ACL 只允许 ADMIN/SYSTEM 写，当前用户只有 RX；
-- `approve`/`deny` 原来都要显式管理员；
-- 经 conduit exec 执行 `Conduit.exe deny` 会被 `builtin:self-protect` 拦（参数指向
-  `C:\ProgramData\Conduit`）。
+新二进制 `B0A67D85…` 已部署。CHANGELOG 已记。
 
-三条路都堵死，形成死锁。deny 是安全方向（只撤销请求、不放行命令），
-所以给它自助 UAC；approve 保持显式管理员。
+## 为什么这么设计
+
+- **只放 deny，不放 approve**：拒绝只收缩授权面（撤销请求/撤销已批准），approve 是放行，
+  必须人工。approve 一行没动。
+- **归属校验在服务端**：caller 来自 `GetNamedPipeClientProcessId` 解析，不信客户端声明。
+  只允许拒自己发起的，防止一个 agent 清掉别人的队列。
+- **恒定 allow**：若让这条 op 受 mode 约束，strict/disabled 下又清不掉，死锁重现。
 
 ## 实测结论
 
-- 造 `reg query HKLM` confirm → pending 出现一条；
-- 普通权限跑 `Conduit.exe deny <id>` → exit=0，UAC 自助提权，pending 清空；
-- 审计 `events.jsonl` 落 `consent_denied`；
-- 同一 ID 跑 approve → 仍报「需要管理员」，exit=1。安全边界守住。
+- 造 `reg query HKLM` confirm → `Conduit deny <id>` 普通权限 → 0.04s、无 UAC、pending 清空；
+- 审计落 `consent_denied`；
+- approve 仍报「需要管理员」；
+- 无效 ID → 服务端报「找不到待确认请求」，不回退 UAC。
 
 ## 验证状态
 
-- `cargo test`：247 passed / 2 failed；2 个失败是既有 PATH 门禁问题
-  （`e2e_argv_allowed_by_policy_runs_without_confirmation`、
-  `e2e_user_config_cannot_inject_rules`），`git stash` 跑基线为 246 passed / 3 failed，
-  确认改动没引入新失败。
-- `cargo clippy --all-targets -- -D warnings`：零告警。
-- 新增测试 `only_deny_gets_self_elevation_not_approve`（源码级断言，守住 approve 不放开）。
+- 新增 3 测试全过：`deny_pending_is_allowed_in_every_mode`、
+  `e2e_deny_pending_rejects_foreign_requests`、`e2e_deny_pending_clears_own_request`。
+- 全量 251 passed / 2 failed；2 个失败是既有 PATH 门禁问题（`whoami` 解析到可写目录被判
+  confirm），与本次改动无关，上一轮 `git stash` 基线已确认。
+- clippy 零告警、`cargo fmt --check` 干净。
 
-## 下一步 / 剩余边界
+## 剩余边界
 
-- 完全无人值守：当前 deny 仍需人工点一次 UAC。若要做成零交互，需新增结构化 op
-  （服务端以 SYSTEM 只写 `.denied`，不碰 `.approved`），属于较大改动，先不碰。
-- 若要把「agent 自助清 pending」写进规则，见 `RULES_SHELL` §八的 confirm 分支：
-  目前写的是「能提权时用提权执行，不能就交还用户」，新行为属于「能提权」那条。
+- 无。原先「完全无人值守」的缺口已补齐。
+- 回退路径（无令牌/服务未起）仍需 UAC，属兜底，正常部署下不会走到。
+
+## 前一轮（已并入）
+
+上一步给 `do_deny` 加的自助 UAC（`relaunch_self_elevated`）保留为回退路径，
+不再是主路径——正常部署下有令牌能连管道，直接走 `deny_pending`。
