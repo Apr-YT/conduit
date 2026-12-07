@@ -130,9 +130,18 @@ pub fn create(
     std::fs::create_dir_all(&pd).map_err(|e| format!("创建 pending 目录失败: {e}"))?;
 
     let hash = request_hash_for(action);
-    // 复用未过期的同哈希请求
+    // 复用未过期的同哈希请求 —— 但必须同发起方。
+    //
+    // 只比 hash 会把「别人的待确认单」发给本次调用方：服务端复用后直接把那条
+    // rid 当成本次请求的确认单返回，提示「管理员拒绝：Conduit deny <rid>」，
+    // 而 deny 的归属校验只放行发起方，于是调用方拿到一张自己没有权限处理的单子，
+    // 重放同一命令又拿回同一条 → 永久卡死（2026-12-07 双 agent 同账户场景）。
+    // 代价是不同发起方各留一份同 hash 的 pending，磁盘可忽略。
     for existing in list(dir) {
-        if existing.request_hash == hash && existing.expires_at_unix >= now_unix() {
+        if existing.request_hash == hash
+            && existing.expires_at_unix >= now_unix()
+            && existing.caller.eq_ignore_ascii_case(caller)
+        {
             return Ok(existing);
         }
     }
@@ -329,6 +338,47 @@ pub fn load(dir: &Path, id: &str) -> Result<PendingRequest, String> {
     serde_json::from_str(&raw).map_err(|e| format!("解析确认请求失败: {e}"))
 }
 
+/// 一条请求的当前状态。
+///
+/// 存在的意义是让调用方（尤其 agent）能区分「该做的事已经做过了」与「做错了」：
+/// 对同一个 ID 重复 `deny` 不该报错，而对不存在的 ID 必须报错。原来只有
+/// `load` 的 `Result`，两种情况都变成一句「可能已过期或已处理」，无法分派。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingState {
+    /// 待确认：可以批准或拒绝
+    Pending,
+    /// 已被拒绝（终局）：再拒绝是幂等成功，不能再批准
+    Denied,
+    /// 已批准、等执行：拒绝会撤销该批准
+    Approved,
+    /// 已过期：既不能批准也不能执行，只剩清理
+    Expired,
+    /// 文件不存在：ID 写错，或已被清理
+    Missing,
+    /// ID 不是十六进制，直接拒绝（防路径穿越）
+    Invalid,
+}
+
+/// 判定单条请求的状态。只读，不动任何文件。
+pub fn state(dir: &Path, id: &str) -> PendingState {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return PendingState::Invalid;
+    }
+    let pd = pending_dir(dir);
+    // 标记优先：`.denied` 是终局，`.approved` 其次
+    if pd.join(format!("{id}.denied")).exists() {
+        return PendingState::Denied;
+    }
+    if pd.join(format!("{id}.approved")).exists() {
+        return PendingState::Approved;
+    }
+    match load(dir, id) {
+        Ok(req) if req.expires_at_unix < now_unix() => PendingState::Expired,
+        Ok(_) => PendingState::Pending,
+        Err(_) => PendingState::Missing,
+    }
+}
+
 /// 列出当前所有待确认请求（按创建时间升序）
 pub fn list(dir: &Path) -> Vec<PendingRequest> {
     let pd = pending_dir(dir);
@@ -507,6 +557,25 @@ mod tests {
         let back = load(&d, &req.id).unwrap();
         assert_eq!(back.request_hash, req.request_hash);
         assert_eq!(back.op, "restart_service");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn create_dedupes_only_within_same_caller() {
+        // 同参数、不同发起方必须各拿一个 rid。否则后到者拿到的是别人的确认单，
+        // 而 deny 的归属校验只放行发起方 → 它手中有一条自己处理不了的请求，
+        // 重放同一命令又复用同一条，卡到 TTL 到期（2026-12-07 双 agent 复现）。
+        let d = tmp("dedupe-caller");
+        let a = act("Spooler");
+        let first = create(&d, "TEST\\alice", 100, &a, Some("Spooler"), 300, None).unwrap();
+        let second = create(&d, "TEST\\bob", 200, &a, Some("Spooler"), 300, None).unwrap();
+        assert_ne!(first.id, second.id, "不同发起方不能共用同一条待确认请求");
+        assert_eq!(second.caller, "TEST\\bob");
+
+        // 同一发起方重复提交仍然复用（保留去重的原意：别把 pending 刷满）。
+        let again = create(&d, "TEST\\alice", 101, &a, Some("Spooler"), 300, None).unwrap();
+        assert_eq!(again.id, first.id, "同一发起方应复用同一条");
+
         let _ = std::fs::remove_dir_all(&d);
     }
 

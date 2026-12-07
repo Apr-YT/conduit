@@ -24,9 +24,19 @@ mod winapi_raw;
 
 use std::io::IsTerminal;
 use std::process::exit;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::Duration;
 use windows_service::service::ServiceState;
+
+/// 进程退出码。默认 1；需要在错误里区分「不存在 / 令牌坏 / 服务不可用」时由
+/// `exit_tag` 改，`main` 末尾统一取它。agent 靠退出码分支，比解析中文更稳。
+static EXIT_CODE: AtomicI32 = AtomicI32::new(1);
+
+/// 给本次失败打个可分支的退出码（不覆盖更具体的既有码）。
+fn exit_tag(code: i32) {
+    EXIT_CODE.store(code, Ordering::Relaxed);
+}
 
 // ============================================================
 // 终端着色：仅交互式终端生效，管道/重定向自动降级，尊重 NO_COLOR/CLICOLOR
@@ -239,12 +249,9 @@ fn main() {
             Ok(code) => exit(code),
             Err(e) => Err(e),
         },
-        "pending" | "approvals" => {
-            show_pending();
-            Ok(())
-        }
+        "pending" | "approvals" => show_pending(&args[2..]),
         "approve" => do_approve(args.get(2).map(|s| s.as_str())),
-        "deny" => do_deny(args.get(2).map(|s| s.as_str())),
+        "deny" => do_deny(&args[2..]),
         "policy" => show_policy(),
         "config" => match args.get(2).map(|s| s.as_str()) {
             Some("check") => config_check(),
@@ -274,8 +281,11 @@ fn main() {
     };
 
     if let Err(e) = result {
-        eprintln!("[错误] {e}");
-        exit(1);
+        // 空消息表示「逐条错误已经打过了，不再补一行汇总」
+        if !e.is_empty() {
+            eprintln!("[错误] {e}");
+        }
+        exit(EXIT_CODE.load(Ordering::Relaxed));
     }
 }
 
@@ -930,23 +940,92 @@ fn relaunch_self_elevated(subargs: &[&str]) -> Result<(), String> {
     }
 }
 
-fn show_pending() {
+fn show_pending(argv: &[String]) -> Result<(), String> {
+    let json = argv.iter().any(|a| a == "--json");
+    let ids_only = argv.iter().any(|a| a == "--ids");
+    // 未知参数报错，不要静默忽略 —— `pending --jsn` 这种拼错若被当成默认
+    // 格式，agent 的 JSON 解析器会拿到中文表格却以为是成功。
+    if let Some(bad) = argv
+        .iter()
+        .find(|a| !matches!(a.as_str(), "--json" | "--ids"))
+    {
+        return Err(format!(
+            "未知参数 {bad}；可用: Conduit pending [--json|--ids]"
+        ));
+    }
+    let me = current_user();
     let dir = common::data_dir();
     let list = consent::list(&dir);
+
+    // 机器可读输出：agent 不该靠解析中文表格拿 ID。`--ids` 每行一个，
+    // `--json` 带全部字段；两者都不加才走人类可读格式。
+    if ids_only {
+        for r in &list {
+            println!("{}", r.id);
+        }
+        return Ok(());
+    }
+    if json {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let arr: Vec<serde_json::Value> = list
+            .iter()
+            .map(|r| {
+                let mine = r.caller.eq_ignore_ascii_case(&me);
+                serde_json::json!({
+                    "id": r.id,
+                    "op": r.op,
+                    "target": r.target,
+                    "params": r.params,
+                    "risk": r.risk,
+                    "caller": r.caller,
+                    "caller_pid": r.caller_pid,
+                    "created_at": r.created_at,
+                    "expires_at_unix": r.expires_at_unix,
+                    "expires_in_secs": r.expires_at_unix.saturating_sub(now),
+                    // 是否本调用方发起：决定这条能不能被 deny（服务端按身份校验）。
+                    // 多 agent 同账户时，别人的单子会混在同一张列表里。
+                    "mine": mine,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({"count": arr.len(), "caller": me, "requests": arr})
+        );
+        return Ok(());
+    }
+
     let on = color_enabled();
     if list.is_empty() {
         println!("{}", c(C_DIM, "没有待确认请求", on));
-        return;
+        return Ok(());
     }
     println!(
         "{}",
         c(C_BOLD, &format!("待确认请求 {} 条:", list.len()), on)
     );
     for r in list {
+        let mine = r.caller.eq_ignore_ascii_case(&me);
         println!();
         println!("  {} {}", c(C_CYAN, "请求 ID:", on), c(C_BOLD, &r.id, on));
         println!("    时间  : {}", r.created_at);
-        println!("    发起方: {} (pid={})", r.caller, r.caller_pid);
+        if mine {
+            println!("    发起方: {} (pid={})", r.caller, r.caller_pid);
+        } else {
+            println!(
+                "    发起方: {} (pid={})  {}",
+                r.caller,
+                r.caller_pid,
+                c(
+                    C_YELLOW,
+                    "他方提交 —— 你不能 deny，需其本人或管理员处理",
+                    on
+                )
+            );
+        }
         println!("    操作  : {}", r.op);
         println!("    参数  : {}", r.params);
         if let Some(t) = &r.target {
@@ -959,6 +1038,7 @@ fn show_pending() {
             c(C_CYAN, &format!("Conduit deny {}", r.id), on)
         );
     }
+    Ok(())
 }
 
 fn do_approve(id: Option<&str>) -> Result<(), String> {
@@ -978,47 +1058,139 @@ fn do_approve(id: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn do_deny(id: Option<&str>) -> Result<(), String> {
-    let Some(id) = id else {
-        return Err("用法: Conduit deny <请求ID>".into());
-    };
-    // 拒绝是安全方向的操作：只撤销待确认请求，不放行任何命令。
-    // 优先走结构化 op `deny_pending`：服务端以 SYSTEM 写 `.denied`，免 UAC，
-    // 且按管道对端身份校验「只能拒自己发起的请求」。
-    //
-    // 只在「管道确实不可用」（无令牌 / 连不上）时回退 UAC；服务端明确拒绝
-    // （如越权）就直接报错，不弹 UAC——否则越权请求会变成一次无意义的提权。
-    let pipe_available = common::read_token().is_some() && protocol::connect_client().is_ok();
-    if pipe_available {
-        let code = client_call(
-            CallSpec {
-                op: Some("deny_pending".into()),
-                argv: None,
-                command: None,
-                target: Some(id.to_string()),
-                cwd: None,
-                timeout_ms: default_timeout_ms(),
-                background: false,
-                as_user: false,
-            },
-            false,
-        );
-        return if code == 0 {
-            Ok(())
+/// `Conduit deny [--all-mine] <请求ID> [<请求ID>...]`
+///
+/// 拒绝是安全方向的操作：只撤销待确认请求，不放行任何命令，所以不需要管理员。
+/// 支持多 ID 与 `--all-mine` —— agent 一次触发多条 confirm 后要能一次清完，
+/// 否则每条都要一次进程启动 + 一次手工拼 ID。
+fn do_deny(argv: &[String]) -> Result<(), String> {
+    let all_mine = argv.iter().any(|a| a == "--all-mine");
+    let mut ids: Vec<String> = argv
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .cloned()
+        .collect();
+
+    if all_mine {
+        let dir = common::data_dir();
+        let me = current_user();
+        for r in consent::list(&dir) {
+            if r.caller.eq_ignore_ascii_case(&me) && !ids.contains(&r.id) {
+                ids.push(r.id);
+            }
+        }
+        if ids.is_empty() {
+            println!("[ok] 没有属于 {me} 的待确认请求");
+            return Ok(());
+        }
+    }
+    if ids.is_empty() {
+        return Err("用法: Conduit deny <请求ID> [<请求ID>...] | Conduit deny --all-mine".into());
+    }
+
+    let mut failed = 0usize;
+    for id in &ids {
+        if let Err(e) = deny_one(id) {
+            eprintln!("[错误] {id}: {e}");
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        // 单条时上面的逐条错误已经说清，不再补一句汇总（否则同一件事两行）
+        return if ids.len() > 1 {
+            Err(format!("{failed}/{} 条拒绝失败", ids.len()))
         } else {
-            Err("拒绝请求失败（服务端拒绝，见上方输出）".into())
+            Err(String::new())
         };
     }
-    // 回退：非提权则 UAC 自助提权；已提权则直接写。
-    // 这条路保留了原先「deny 可由管理员显式执行」的语义。
-    if !is_elevated() {
-        return relaunch_self_elevated(&["deny", id]);
+    if ids.len() > 1 {
+        println!("[ok] 已处理 {} 条请求", ids.len());
     }
-    let by = current_user();
-    let dir = common::data_dir();
-    consent::deny(&dir, id, &by)?;
-    println!("[ok] 已拒绝请求 {id}（拒绝者: {by}）");
     Ok(())
+}
+
+/// 拒绝单条。状态先判一遍再动手，这样「重复拒绝」「已过期」「ID 写错」三种
+/// 情形各有明确结论，而不是统统变成一句「可能已过期或已处理」。
+fn deny_one(id: &str) -> Result<(), String> {
+    let dir = common::data_dir();
+    match consent::state(&dir, id) {
+        // 已经是拒绝状态：重复拒绝是幂等成功（agent 重试不该报错）
+        consent::PendingState::Denied => {
+            println!("[ok] 请求 {id} 已处于拒绝状态，无需重复操作");
+            return Ok(());
+        }
+        // 已过期：窗口已过，这条请求再也执行不了，拒绝的目标已经达成，不必重试
+        consent::PendingState::Expired => {
+            println!("[ok] 请求 {id} 已过期（确认窗口内未处理），无法执行，无需拒绝");
+            return Ok(());
+        }
+        consent::PendingState::Missing => {
+            exit_tag(2);
+            return Err(
+                "请求不存在（ID 写错，或已被清理）。用 `Conduit pending --ids` 核对".into(),
+            );
+        }
+        consent::PendingState::Invalid => {
+            exit_tag(2);
+            return Err("请求 ID 格式无效（应为十六进制）".into());
+        }
+        // 待确认 / 已批准（拒绝会撤销批准）都走正常拒绝流程
+        consent::PendingState::Pending | consent::PendingState::Approved => {}
+    }
+
+    // 已提权：管理员直接写。管理员代拒别人的请求是原先就有的语义
+    // （`deny` 在管道版之前就是 `require_admin()`），这里保留。
+    if is_elevated() {
+        let by = current_user();
+        consent::deny(&dir, id, &by)?;
+        println!("[ok] 已拒绝请求 {id}（拒绝者: {by}）");
+        return Ok(());
+    }
+
+    // 非提权：只能经管道 op，由服务端按「管道对端身份」校验归属。
+    //
+    // 这里**不再自动弹 UAC**：无令牌 / 服务没起时弹一次 UAC，在非交互环境里
+    // 就是等人点确认，超时后回一句「部署目录未改动」，agent 既不知道怎么修
+    // 也不知道该不该重试。三种前置条件分别给结论，各自有退出码。
+    let token = match common::read_token() {
+        Some(t) => t,
+        None => {
+            exit_tag(5);
+            return Err("未找到令牌：首次使用需管理员运行 Conduit install，令牌损坏则 Conduit rotate-token。本操作不会弹 UAC。".into());
+        }
+    };
+    // 令牌形态先自查：格式坏了还发出去，会按身份累计鉴权失败，第 5 次起
+    // 整个账户被锁 120 秒——连 pending/exec 一起失效，现场看起来跟 deny 无关。
+    if token.len() != 64 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        exit_tag(5);
+        return Err("令牌文件为空或格式异常（应为 64 位十六进制）。不要重试：连续失败会按身份锁定鉴权。请管理员运行 Conduit rotate-token".into());
+    }
+    if let Err(e) = protocol::connect_client() {
+        exit_tag(6);
+        return Err(format!(
+            "中继服务不可用（{e}）。先 Conduit start；若服务已停用，请用管理员终端执行 Conduit deny {id}"
+        ));
+    }
+    let code = client_call(
+        CallSpec {
+            op: Some("deny_pending".into()),
+            argv: None,
+            command: None,
+            target: Some(id.to_string()),
+            cwd: None,
+            timeout_ms: default_timeout_ms(),
+            background: false,
+            as_user: false,
+        },
+        false,
+    );
+    // 服务端的具体原因已经由 client_call 打到 stderr（[relay error] 那一行），
+    // 这里不再重复一遍，只补一句给调用方看的分支提示。
+    if code == 0 {
+        Ok(())
+    } else {
+        Err("服务端拒绝（原因见上方 relay error 行）".into())
+    }
 }
 
 /// 当前 `DOMAIN\user`，作为批准/拒绝动作在审计里的主体。
@@ -2548,10 +2720,11 @@ fn print_help(on: bool) {
   Conduit explain --shell <命令>   以 shell 形态判定（不执行）
   Conduit explain --json           判定结果供程序消费
   Conduit op <操作> [--target X] 结构化操作（query_system_info / query_service /
-                                 restart_service / read_state_file）
-  Conduit pending      查看待确认请求（需人工批准的操作）
+                                 restart_service / read_state_file / deny_pending）
+  Conduit pending [--json|--ids]  查看待确认请求（--ids 每行一个 ID，供脚本消费）
   Conduit approve <id> 批准一条待确认请求（需管理员）
-  Conduit deny <id>    拒绝一条待确认请求（需管理员）
+  Conduit deny <id>... [--all-mine]
+                       拒绝待确认请求（不需管理员；只撤销请求，不放行命令）
   Conduit policy       查看当前授权策略与自动允许范围
   Conduit config check 校验全部配置层（默认/用户/管理员/规则目录），有错返回非零
   Conduit config show  显示合并后的生效配置与路径（--json 供程序消费）
@@ -2618,21 +2791,23 @@ mod tests {
         ));
     }
 
-    /// 安全边界：deny 可以自助 UAC 提权（拒绝是安全方向），approve 必须
-    /// 保持显式管理员。任何人误把 approve 也加上自动提权，这条会红。
+    /// 安全边界：approve 必须显式管理员且绝不自动提权；deny 不需管理员，
+    /// 非提权走管道 op（由服务端校验归属），已提权才直写。
+    /// 谁把 deny 加回自动 UAC、或把 approve 的 require_admin 删掉，这条会红。
     #[test]
-    fn only_deny_gets_self_elevation_not_approve() {
+    fn only_approve_requires_admin_and_deny_never_self_elevates() {
         let src = include_str!("main.rs");
-        let approve = src
-            .split("fn do_approve(")
-            .nth(1)
-            .and_then(|s| s.split("\nfn ").next())
-            .unwrap_or("");
-        let deny = src
-            .split("fn do_deny(")
-            .nth(1)
-            .and_then(|s| s.split("\nfn ").next())
-            .unwrap_or("");
+        // 取「函数体直到下一个 fn 定义」，够用于这几个函数（都紧跟着另一个 fn）。
+        let body_of = |name: &str| -> &str {
+            src.split(name)
+                .nth(1)
+                .and_then(|s| s.split("\nfn ").next())
+                .unwrap_or("")
+        };
+        let approve = body_of("fn do_approve(");
+        let deny = body_of("fn do_deny(");
+        let deny_one = body_of("fn deny_one(");
+
         assert!(
             approve.contains("require_admin()"),
             "approve 必须显式要管理员"
@@ -2642,8 +2817,16 @@ mod tests {
             "approve 绝不能自动提权"
         );
         assert!(
-            deny.contains("relaunch_self_elevated"),
-            "deny 应能自助 UAC 提权"
+            !deny.contains("require_admin()"),
+            "deny 不应要求管理员——只撤销请求，不放行命令"
+        );
+        assert!(
+            !deny_one.contains("relaunch_self_elevated"),
+            "deny 不得自动弹 UAC：非交互环境会卡在等人点确认"
+        );
+        assert!(
+            deny_one.contains("\"deny_pending\"") && deny_one.contains("is_elevated()"),
+            "deny 应走管道 op（非提权）或直写（已提权）"
         );
     }
 

@@ -5,20 +5,64 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **安全：Defender 精确例外可被 `-Command` 尾随参数绕过（任意 SYSTEM 命令执行）。**
+  `is_defender_realtime_toggle` 原来只看 `-Command` 的下一个参数，而 PowerShell 会把
+  `-Command` 之后的**所有**参数用空格拼接后当脚本执行（实测
+  `-Command 'Write-Output A' '; Write-Output B'` 两行都跑）。于是
+  `["powershell","-Command","Set-MpPreference -DisableRealtimeMonitoring $true","; icacls …"]`
+  能过例外，且因为例外提前 `return None`，连 `builtin:self-protect` 也一起跳过。
+  修法：`-Command` 必须是最后一个参数（`i + 2 == args.len()`）；前置开关只认
+  `-NoProfile/-NoLogo/-NonInteractive/-ExecutionPolicy/-WindowStyle`，其余（如
+  `-EncodedCommand`）一律不匹配；命令体禁引号；例外只跳过 shell-host / downloader /
+  destructive，**self-protect 继续执行**。新增三条反例测试。
+- **confirm 去重不比对发起方，后到者拿到别人的待确认单。** `consent::create` 原来只比
+  参数哈希，服务端把复用到的 `pending.id` 当成本次调用方的确认单返回，而 `deny_pending`
+  的归属校验只放行发起方 → 调用方手里有一条自己处理不了的请求，重放同一命令又复用同一条，
+  卡到 TTL 到期（双 agent / 多会话同账户场景）。修法：复用条件加
+  `existing.caller.eq_ignore_ascii_case(caller)`，不同发起方各留一份；新增
+  `create_dedupes_only_within_same_caller` 测试。确认单同时写明「同命令的待确认项共享
+  同一份批准：谁先重放谁执行，批准随即被消费，其余需重新审批」。
+
+### Changed
+
+- **`deny` 不再自动弹 UAC。** 上一版在管道不可用时 `relaunch_self_elevated`，非交互
+  环境里就是卡在等人点确认，超时后回一句「部署目录未改动」，agent 既不知道怎么修也不知道
+  该不该重试。现在三种前置条件分别给结论并带退出码：无令牌 / 令牌格式异常 → 5（并提示
+  不要重试，格式坏了重试会触发按身份的鉴权限流）；服务连不上 → 6（提示 `Conduit start`
+  或管理员终端直写）；已提权 → 直写（管理员代拒别人的请求，保留原语义）。
+- **`deny` 失败信息降噪**：服务端原因只由 `[relay error]` 打一次，不再追加一句重复的
+  「拒绝请求失败」；单 ID 失败不再补「1/1 条失败」汇总。
+- **越权报错不回显对方身份**（`owner`/`caller` 只进审计 `deny_pending_forbidden`），
+  避免借同参数去重读别人的账户名。
+- **`deny` 前置状态判定**：新增 `consent::state`（pending/denied/approved/expired/missing/
+  invalid）。重复拒绝是幂等成功、已过期直接告知无需拒绝（都 exit 0）；ID 不存在 / 格式非法
+  exit 2，不再和「已过期」「已执行」混成一句「可能已过期或已处理」。
+- **执行 Defender 例外命令后追加复核提示**：篡改防护会把修改静默忽略、进程仍 exit 0，
+  现在 stdout 末尾明确写「退出码 0 ≠ 已生效，请用 Get-MpPreference 核对」。
+
 ### Added
 
+- **`Conduit pending --json | --ids`**：agent 不必再解析中文表格取 ID。`--json` 带
+  `id/op/params/target/risk/caller/caller_pid/created_at/expires_in_secs/mine`，
+  `mine` 标出「是否本调用方发起」（决定这条能不能 deny）。未知参数报错而不是静默忽略。
+  人类可读格式里，他方提交的请求会标注「你不能 deny，需其本人或管理员处理」。
+- **`Conduit deny <id>... [--all-mine]`**：支持多 ID 与批量清理自己的队列，
+  不再「`deny a b` 只处理 a 却 exit 0」。
 - **结构化 op `deny_pending`：agent 免 UAC 清自己的待确认请求。** 服务端以 SYSTEM 身份
   只写 `.denied`（`consent::deny`），并按管道对端身份校验「只能拒本调用方自己发起的请求」，
   越权直接报错。策略层对这条 op 恒定 `allow`（`policy:deny-pending`），不受 mode /
   `default_decision` 约束——它只收缩授权面、不放行任何命令，若被 strict/disabled 挡住
   就又回到「agent 清不掉自己造的 pending」的死锁。客户端 `Conduit deny <id>` 优先走管道
-  op，实测 0.04s、无 UAC；仅在无令牌/连不上时回退 UAC 自助提权。
+  op，实测 0.04s、无 UAC。
   `approve` 保持显式管理员，绝不自动提权。
   新增测试：`deny_pending_is_allowed_in_every_mode`（四种 mode 全 allow）、
   `e2e_deny_pending_rejects_foreign_requests`（越权拒绝且不删他人请求）、
   `e2e_deny_pending_clears_own_request`（正向清队列）。
 
-- **deny 支持自助 UAC 提权，解开 agent 自造 pending 的死锁。** `do_deny` 在非提权时
+- **deny 支持自助 UAC 提权，解开 agent 自造 pending 的死锁。**（已被上方「deny 不再
+  自动弹 UAC」取代：自助清理改走管道 op，不再需要 UAC；本条仅留作历史。）`do_deny` 在非提权时
   复用 `update` 既有的 `relaunch_self_elevated`，弹一次 UAC 后以管理员身份完成拒绝；
   之前 agent 触发 confirm 后，pending 目录 ACL 只允许 ADMIN/SYSTEM 写（`KING\Administrator`
   只有 RX），而 `approve`/`deny` 都要显式管理员，agent 清不掉自己造的请求，只能留给人工。

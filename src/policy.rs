@@ -979,15 +979,30 @@ fn builtin_deny(action: &Action<'_>, protected: &[PathBuf]) -> Option<(String, S
             let base = program_basename(program);
 
             // 0) 精确例外：管理员经中继开关 Defender 实时防护。
-            // 只在整条命令严格等于 Set-MpPreference -DisableRealtimeMonitoring
-            // $true/$false 时跳过 shell-host / destructive 拦截，交回策略层判定。
-            // 任何额外语句（分号、管道）、其他 cmdlet 或非 -Command 调用一律不匹配。
-            if is_defender_realtime_toggle(program, args) {
-                return None;
-            }
+            //
+            // 例外只跳过 shell-host / downloader / destructive 三类拦截：
+            // self-protect 必须继续执行（见下方第 3 步），否则一条被判为
+            // 「精确例外」的命令可以顺手改 Conduit 自己的策略或令牌。
+            let defender_exact = is_defender_realtime_toggle(program, args);
 
             // 1) 间接执行宿主
-            if SHELL_HOSTS.contains(&base.as_str()) {
+            if !defender_exact && SHELL_HOSTS.contains(&base.as_str()) {
+                // 形似而失配的 defender 开关，单独给可操作的报错，避免 agent
+                // 在「请改用结构化 argv」和「关闭安全控制」两句之间来回试。
+                if matches!(base.as_str(), "powershell" | "pwsh")
+                    && args
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().contains("set-mppreference"))
+                {
+                    return Some((
+                        "builtin:shell-host".into(),
+                        format!(
+                            "powershell 只精确放行一条命令：Conduit exec powershell.exe -NoProfile -Command \"Set-MpPreference -DisableRealtimeMonitoring $true\"。\
+                             要求：-Command 必须是最后一个参数；命令体恰好三段；不加引号、分号、管道；\
+                             bash/cmd 里 $true 会被展开成空串，请用 true 或 1，或整体加单引号。当前参数为 {args:?}"
+                        ),
+                    ));
+                }
                 return Some((
                     "builtin:shell-host".into(),
                     format!(
@@ -1022,8 +1037,11 @@ fn builtin_deny(action: &Action<'_>, protected: &[PathBuf]) -> Option<(String, S
                 ));
             }
             // 4) 破坏性系统工具（按子命令判定，避免误伤只读查询）
-            if let Some(why) = destructive_system_tool(&base, args) {
-                return Some(("builtin:destructive".into(), why));
+            // 精确 defender 例外跳过这一条；self-protect 在上面已跑过，不跳。
+            if !defender_exact {
+                if let Some(why) = destructive_system_tool(&base, args) {
+                    return Some(("builtin:destructive".into(), why));
+                }
             }
             None
         }
@@ -1071,7 +1089,7 @@ fn builtin_deny(action: &Action<'_>, protected: &[PathBuf]) -> Option<(String, S
 /// 只有这一条精确命令能绕过两类内置拦截，仍要过策略层（allow/confirm/default）判定。
 /// 判据写死在代码里，策略文件无法扩大它；篡改防护（TamperProtection）是否放行
 /// 由 Windows 自己决定，与本函数无关 —— 本函数只解决 Conduit 这一侧的拦截。
-fn is_defender_realtime_toggle(program: &str, args: &[String]) -> bool {
+pub(crate) fn is_defender_realtime_toggle(program: &str, args: &[String]) -> bool {
     let base = program_basename(program);
     if !matches!(base.as_str(), "powershell" | "pwsh") {
         return false;
@@ -1088,16 +1106,39 @@ fn is_defender_realtime_toggle(program: &str, args: &[String]) -> bool {
     let Some(i) = idx else {
         return false;
     };
-    // -Command 之后必须恰好一个命令体参数；前后不能有别的参数（-NoProfile 等允许在前）。
-    let body = match owned.get(i + 1) {
-        Some(b) => b,
-        None => return false,
+    // `-Command` 必须是最后一个参数。PowerShell 会把 `-Command` 之后的**所有**
+    // 参数用空格拼起来当脚本执行，所以多带一个参数＝多带一条命令。
+    // 2026-12-07 实测：`-Command 'Write-Output BODY' '; Write-Output INJECTED'`
+    // 两行都执行。只检查 `args[i+1]` 而不检查尾随参数，等于开了一条任意
+    // SYSTEM 命令执行通道。
+    if i + 2 != owned.len() {
+        return false;
+    }
+    // `-Command` 之前的开关只允许无害的这几种（含取值），其余一律不认，
+    // 免得 `-EncodedCommand` 之类换个入口绕开命令体检查。
+    let mut k = 0;
+    while k < i {
+        match owned[k].as_str() {
+            "-noprofile" | "-nologo" | "-noninteractive" => k += 1,
+            "-executionpolicy" | "-windowstyle" => {
+                if k + 1 >= i {
+                    return false; // 缺取值
+                }
+                k += 2;
+            }
+            _ => return false,
+        }
+    }
+    let Some(body) = owned.get(i + 1) else {
+        return false;
     };
-    // 拼接符一律拒绝，避免一条命令里夹带第二条。
-    if body
-        .chars()
-        .any(|c| matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '\n' | '\r'))
-    {
+    // 拼接符与引号一律拒绝：一条命令里不能夹带第二条，也不能靠引号改写解析。
+    if body.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '|' | '&' | '(' | ')' | '`' | '"' | '\'' | '\n' | '\r'
+        )
+    }) {
         return false;
     }
     let tokens: Vec<&str> = body.split_whitespace().collect();
@@ -2416,6 +2457,45 @@ mod tests {
             &[
                 "-Command",
                 "Set-MpPreference -DisableRealtimeMonitoring $true -Extra x",
+            ],
+        );
+        assert_eq!(v.decision, Decision::Deny);
+
+        // 6) `-Command` 之后追加 argv：PowerShell 会把它们空格拼接后当脚本执行
+        //    （实测 `-Command 'Write-Output A' '; Write-Output B'` 两行都跑），
+        //    所以尾随参数就是一条任意代码执行通道，必须拦。
+        let v = eval_argv(
+            &p,
+            "powershell",
+            &[
+                "-Command",
+                "Set-MpPreference -DisableRealtimeMonitoring $true",
+                "; icacls C:\\ProgramData\\Conduit /grant *S-1-1-0:(F)",
+            ],
+        );
+        assert_eq!(v.decision, Decision::Deny, "-Command 后的尾随参数必须拦");
+
+        // 7) 未识别的前置开关不放行：换入口绕开命令体检查
+        //    （-EncodedCommand 之类）在这里就该断掉。
+        let v = eval_argv(
+            &p,
+            "powershell",
+            &[
+                "-EncodedCommand",
+                "AAAA",
+                "-Command",
+                "Set-MpPreference -DisableRealtimeMonitoring $true",
+            ],
+        );
+        assert_eq!(v.decision, Decision::Deny, "未知前置开关不得借例外放行");
+
+        // 8) 命令体带引号：解析可能被改写，一律不认。
+        let v = eval_argv(
+            &p,
+            "powershell",
+            &[
+                "-Command",
+                "Set-MpPreference '-DisableRealtimeMonitoring' $true",
             ],
         );
         assert_eq!(v.decision, Decision::Deny);

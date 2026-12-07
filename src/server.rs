@@ -717,11 +717,27 @@ fn handle_client(mut file: File) {
                     gate_reason.as_deref(),
                 ) {
                     Ok(pending) => {
+                        // 同一条命令可能被多个调用方各自提交（去重按 callers 隔离后，
+                        // 每条命令每人一张单）。批准按参数哈希生效，批一张就放行了
+                        // 所有重放者，这句话必须写进确认单，否则批准的人以为只批了一个。
+                        let same_hash = consent::list(&data_dir)
+                            .iter()
+                            .filter(|r| r.request_hash == pending.request_hash)
+                            .count();
+                        let fanout = if same_hash > 1 {
+                            format!(
+                                "\n同命令还有 {} 条待确认（不同发起方）：批准按参数哈希生效，\
+                                 谁先重放谁执行，一次批准只放行一次执行，其余需重新审批。",
+                                same_hash - 1
+                            )
+                        } else {
+                            String::new()
+                        };
                         let msg = format!(
                             "需要人工确认：\n  请求 ID : {}\n  操作    : {op_str}\n  参数    : {params}\n  \
                              风险    : {}\n  有效期  : {ttl}s（过期作废）\n\n\
                              管理员批准：Conduit approve {}\n管理员拒绝：Conduit deny {}\n\
-                             批准后重新执行同一条命令即可（参数必须完全一致）。",
+                             批准后重新执行同一条命令即可（参数必须完全一致）。{fanout}",
                             pending.id, pending.risk, pending.id, pending.id
                         );
                         common::log_exec(
@@ -886,10 +902,27 @@ fn handle_client(mut file: File) {
     // 未脱敏的预览会长期留在 logs\events.jsonl 并被 `Conduit tail` 展示。
     let out_preview: String = common::redact(&r.stdout).chars().take(200).collect();
 
+    // 「exit 0 但实际没生效」是本仓最容易误报的一类：Windows 篡改防护会把
+    // Set-MpPreference 的修改静默忽略，进程却正常退出。命中精确例外形态时
+    // 追加一句复核提示，避免调用方拿 exit 0 当成功上报。
+    let mut stdout = r.stdout;
+    if let policy::Action::Argv { program, args, .. } = &action {
+        if policy::is_defender_realtime_toggle(program, args) {
+            if !stdout.is_empty() && !stdout.ends_with('\n') {
+                stdout.push('\n');
+            }
+            stdout.push_str(
+                "[提示] 命令已执行并返回 0，但这不等于设置已生效：若 Windows 篡改防护开启，\
+                 本次修改会被系统静默忽略。请用 Get-MpPreference 核对 -DisableRealtimeMonitoring \
+                 的实际值，不要仅凭退出码判断。\n",
+            );
+        }
+    }
+
     let resp = Response {
         ok: r.error.is_none() && !r.timed_out,
         exit_code: r.exit_code,
-        stdout: r.stdout,
+        stdout,
         stderr: r.stderr,
         error: if r.timed_out {
             Some("执行超时".to_string())
@@ -1192,9 +1225,17 @@ fn run_structured_op(
                 Err(e) => return op_err(format!("找不到待确认请求 {id}: {e}")),
             };
             if !req.caller.eq_ignore_ascii_case(caller) {
+                // 不回显对方身份：rid 虽不可枚举，但同参数请求会去重复用同一条，
+                // 回显发起方等于给了一个「读别人名字」的口子。真实归属只进审计。
+                crate::common::log_event(serde_json::json!({
+                    "ts": crate::common::now_str(),
+                    "type": "deny_pending_forbidden",
+                    "request_id": id,
+                    "owner": req.caller,
+                    "caller": caller,
+                }));
                 return op_err(format!(
-                    "拒绝越权：请求 {id} 的发起方是 {}，调用方是 {caller}，只能拒绝自己的请求",
-                    req.caller
+                    "拒绝越权：请求 {id} 不属于本调用方，只能拒绝自己发起的请求"
                 ));
             }
             match consent::deny(&dir, id, caller) {
