@@ -954,6 +954,14 @@ fn builtin_deny(action: &Action<'_>, protected: &[PathBuf]) -> Option<(String, S
         } => {
             let base = program_basename(program);
 
+            // 0) 精确例外：管理员经中继开关 Defender 实时防护。
+            // 只在整条命令严格等于 Set-MpPreference -DisableRealtimeMonitoring
+            // $true/$false 时跳过 shell-host / destructive 拦截，交回策略层判定。
+            // 任何额外语句（分号、管道）、其他 cmdlet 或非 -Command 调用一律不匹配。
+            if is_defender_realtime_toggle(program, args) {
+                return None;
+            }
+
             // 1) 间接执行宿主
             if SHELL_HOSTS.contains(&base.as_str()) {
                 return Some((
@@ -1024,6 +1032,60 @@ fn builtin_deny(action: &Action<'_>, protected: &[PathBuf]) -> Option<(String, S
             None
         }
     }
+}
+
+/// 精确识别「经中继开关 Defender 实时防护」这一条授权操作。
+///
+/// 只匹配 `powershell/pwsh -Command "Set-MpPreference -DisableRealtimeMonitoring $true|$false"`：
+/// - 程序必须是 powershell / pwsh；
+/// - 必须带 `-Command`（或 `-c`），且命令体只有一条 `Set-MpPreference`，
+///   参数只有 `-DisableRealtimeMonitoring`，值只有 `$true` / `$false`（大小写不敏感）；
+/// - 命令体里出现 `;`、管道、`&&`、`&`、`(`、`)` 等拼接符一律不匹配，防止夹带第二条命令；
+/// - 任何别的参数、别的 cmdlet、别的 Defender 选项（如 `-DisableTamperProtection`）都不匹配。
+///
+/// 这是对 `builtin:shell-host` 与 `builtin:destructive` 的**收窄例外**：
+/// 只有这一条精确命令能绕过两类内置拦截，仍要过策略层（allow/confirm/default）判定。
+/// 判据写死在代码里，策略文件无法扩大它；篡改防护（TamperProtection）是否放行
+/// 由 Windows 自己决定，与本函数无关 —— 本函数只解决 Conduit 这一侧的拦截。
+fn is_defender_realtime_toggle(program: &str, args: &[String]) -> bool {
+    let base = program_basename(program);
+    if !matches!(base.as_str(), "powershell" | "pwsh") {
+        return false;
+    }
+    // 找 -Command / -c 的位置，命令体是它的下一个参数。
+    let owned: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let mut idx = None;
+    for (i, a) in owned.iter().enumerate() {
+        if a == "-command" || a == "-c" {
+            idx = Some(i);
+            break;
+        }
+    }
+    let Some(i) = idx else {
+        return false;
+    };
+    // -Command 之后必须恰好一个命令体参数；前后不能有别的参数（-NoProfile 等允许在前）。
+    let body = match owned.get(i + 1) {
+        Some(b) => b,
+        None => return false,
+    };
+    // 拼接符一律拒绝，避免一条命令里夹带第二条。
+    if body
+        .chars()
+        .any(|c| matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '\n' | '\r'))
+    {
+        return false;
+    }
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    tokens.len() == 3
+        && tokens[0] == "set-mppreference"
+        && tokens[1] == "-disablerealtimemonitoring"
+        && (tokens[2] == "$true"
+            || tokens[2] == "true"
+            || tokens[2] == "1"
+            || tokens[2] == "$false"
+            || tokens[2] == "false"
+            || tokens[2] == "0")
 }
 
 /// 破坏性系统工具的结构化判定（argv 模式）。
@@ -2251,6 +2313,88 @@ mod tests {
         let v = eval_argv(&p, "cmd", &["/c", "whoami"]);
         assert_eq!(v.decision, Decision::Deny, "内置保护必须优先于 allow 规则");
         assert_eq!(v.rule_id, "builtin:shell-host");
+    }
+
+    #[test]
+    fn defender_realtime_toggle_is_not_builtin_denied() {
+        // 精确命令：shell-host 与 destructive 两类内置拦截都不再命中，落到策略层。
+        let p = policy();
+        for value in ["$true", "true", "1", "$false", "false", "0"] {
+            let v = eval_argv(
+                &p,
+                "powershell",
+                &[
+                    "-NoProfile",
+                    "-Command",
+                    &format!("Set-MpPreference -DisableRealtimeMonitoring {value}"),
+                ],
+            );
+            assert_ne!(
+                v.decision,
+                Decision::Deny,
+                "精确的实时防护开关命令必须绕过 builtin，实际 rule={}",
+                v.rule_id
+            );
+            assert!(
+                !v.rule_id.starts_with("builtin:"),
+                "不应再由任何 builtin 规则判定，实际 rule={}",
+                v.rule_id
+            );
+        }
+        // pwsh 与 -c 写法同样放行。
+        let v = eval_argv(
+            &p,
+            "pwsh",
+            &["-c", "Set-MpPreference -DisableRealtimeMonitoring $false"],
+        );
+        assert_ne!(v.decision, Decision::Deny, "pwsh -c 写法应同样放行");
+    }
+
+    #[test]
+    fn defender_toggle_exception_is_narrow() {
+        let p = policy();
+        // 1) 夹带第二条命令：仍被内建拦截。
+        let v = eval_argv(
+            &p,
+            "powershell",
+            &[
+                "-Command",
+                "Set-MpPreference -DisableRealtimeMonitoring $true; calc.exe",
+            ],
+        );
+        assert_eq!(v.decision, Decision::Deny, "分号夹带必须仍被拦");
+        // 2) 别的 Defender 选项：仍被拦。
+        let v = eval_argv(
+            &p,
+            "powershell",
+            &[
+                "-Command",
+                "Set-MpPreference -DisableTamperProtection $true",
+            ],
+        );
+        assert_eq!(v.decision, Decision::Deny, "篡改防护开关不得借例外放行");
+        // 3) 别的 cmdlet：仍被 shell-host 拦。
+        let v = eval_argv(&p, "powershell", &["-Command", "Get-Process"]);
+        assert_eq!(v.decision, Decision::Deny);
+        // 4) 非 powershell 的 set-mppreference：仍被 destructive 拦。
+        let v = eval_argv(
+            &p,
+            "set-mppreference",
+            &["-DisableRealtimeMonitoring", "$true"],
+        );
+        assert_eq!(v.decision, Decision::Deny);
+        // 5) 少参数 / 多参数都不匹配。
+        let v = eval_argv(&p, "powershell", &["-Command", "Set-MpPreference"]);
+        assert_eq!(v.decision, Decision::Deny);
+        let v = eval_argv(
+            &p,
+            "powershell",
+            &[
+                "-Command",
+                "Set-MpPreference -DisableRealtimeMonitoring $true -Extra x",
+            ],
+        );
+        assert_eq!(v.decision, Decision::Deny);
     }
 
     #[test]

@@ -7,6 +7,18 @@
 
 ### Added
 
+- **精确例外：经中继开关 Defender 实时防护。** 新增 `is_defender_realtime_toggle`，
+  只对 `powershell/pwsh -Command "Set-MpPreference -DisableRealtimeMonitoring $true|$false"`
+  这一条精确命令跳过 `builtin:shell-host` 与 `builtin:destructive` 拦截，交回策略层判定。
+  判据写死在代码里：命令体恰好三个 token、程序名只认 powershell/pwsh、值只认
+  `$true/true/1` 与 `$false/false/0`，出现 `;`、`|`、`&`、`(`、`` ` `` 等拼接符一律不匹配。
+  其余 powershell 用法、其他 Defender 选项（如 `-DisableTamperProtection`）、
+  非 powershell 的 `set-mppreference` 仍被内置保护拒绝。新增两个测试覆盖放行与收窄边界。
+  **注意**：这只解除 Conduit 一侧的拦截；Windows 篡改防护（TamperProtection=1）开启时，
+  即使以 SYSTEM 执行，`Set-MpPreference` 仍会被 Windows 静默拒绝——实测执行 exit 0
+  但 `DisableRealtimeMonitoring` 保持 False。要真正关实时防护，须先在 Windows 安全中心
+  GUI 里关闭篡改防护。
+
 - **CI 补上格式与静态检查（`.github/workflows/ci.yml`）。** 现有的 `build-gnu` job
   只做 `build.sh` + `cargo test`，`rustfmt` 差异和 clippy 告警都拦不住——而正是
   这类问题曾长期潜伏（rustfmt 组件没装、153 处差异无人发现）。现在在构建之后加两步：
